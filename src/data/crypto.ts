@@ -1,6 +1,7 @@
 import type { AssetSeries, Candle, MarketData, OIPoint, StrikeRow } from './types';
 import { CRYPTO_ASSETS, CRYPTO_EXCLUDE, THOUSAND_X } from './universe';
 import { BAR, MIN } from './time';
+import { checkedCandles, finiteNonnegative, finitePositive, validOi } from './quality';
 
 /**
  * Live crypto perpetuals, read straight from the exchanges' public APIs in
@@ -15,6 +16,26 @@ import { BAR, MIN } from './time';
 
 const LOOKBACK_BARS = 48 * 12; // 48h of 5-minute bars: 24h window plus a day for volume levels
 const OI_BARS = 24 * 12 + 2;
+export const CRYPTO_STATUS_PREFIX = 'Crypto feed status:';
+
+function freshCandles(candles: Candle[]): Candle[] {
+  const checked = checkedCandles(candles);
+  const last = checked[checked.length - 1];
+  const now = Date.now();
+  if (last.t > now || now - (last.t + BAR) > 2 * BAR) throw new Error('candle response is stale or future-dated');
+  return checked;
+}
+
+/** Per-symbol errors cannot turn a failed refresh into a fresh market snapshot. */
+function refreshedMarket(data: MarketData, assets: AssetSeries[]): MarketData {
+  const refreshed = assets.filter((a, i) => a !== data.assets[i]).length;
+  if (refreshed === 0) throw new Error(`${data.source}: no assets returned usable fresh candles; retaining the previous snapshot`);
+  const previousNote = data.note?.startsWith(CRYPTO_STATUS_PREFIX) ? undefined : data.note;
+  const note = refreshed < assets.length
+    ? `${CRYPTO_STATUS_PREFIX} ${refreshed}/${assets.length} assets refreshed; failed assets retain their previous observations.`
+    : previousNote;
+  return { ...data, asOf: Date.now(), live: true, assets, note };
+}
 
 export interface CryptoFeed {
   load(count: number): Promise<MarketData>;
@@ -22,14 +43,21 @@ export interface CryptoFeed {
   refresh(data: MarketData): Promise<MarketData>;
 }
 
+export interface CryptoRequestOptions {
+  /** Bound to this loader/feed only; the caller may enforce its request budget here. */
+  fetcher?: typeof fetch;
+}
+
+type JsonRequest = <T>(url: string, init?: RequestInit, timeoutMs?: number) => Promise<T>;
+
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-async function getJson<T>(url: string, init?: RequestInit, timeoutMs = 12_000): Promise<T> {
+async function fetchJson<T>(fetcher: typeof fetch, url: string, init?: RequestInit, timeoutMs = 12_000): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const res = await fetch(url, { ...init, signal: ctrl.signal });
+      const res = await fetcher(url, { ...init, signal: ctrl.signal });
       if (res.status === 429 && attempt < 2) { await sleep(1000 * (attempt + 1)); continue; } // the venue asked us to slow down
       if (!res.ok) throw new Error(`${res.status} ${res.statusText} from ${new URL(url).host}`);
       return (await res.json()) as T;
@@ -38,6 +66,13 @@ async function getJson<T>(url: string, init?: RequestInit, timeoutMs = 12_000): 
     }
   }
 }
+
+function jsonRequester(fetcher: typeof fetch): JsonRequest {
+  return <T>(url: string, init?: RequestInit, timeoutMs?: number) => fetchJson<T>(fetcher, url, init, timeoutMs);
+}
+
+// Resolve the browser/server fetch at call time so normal runtime behavior is unchanged.
+const defaultJsonRequest = jsonRequester((input, init) => fetch(input, init));
 
 /** Runs tasks with at most `limit` in flight. */
 export async function pool<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
@@ -89,58 +124,60 @@ export const binanceKline = (k: BinanceKline): Candle => ({
 
 interface BinanceOiHist { sumOpenInterest: string; sumOpenInterestValue: string; timestamp: number }
 
-export const binanceFeed: CryptoFeed = {
-  async load(count) {
-    const [tickers, premium] = await Promise.all([
-      getJson<Array<{ symbol: string; quoteVolume: string; lastPrice: string }>>(`${BINANCE}/fapi/v1/ticker/24hr`),
-      getJson<Array<{ symbol: string; lastFundingRate: string }>>(`${BINANCE}/fapi/v1/premiumIndex`).catch(() => []),
-    ]);
-    const funding = new Map(premium.map(p => [p.symbol, +p.lastFundingRate]));
-    const picked = pickUniverse(tickers.map(t => ({ venue: t.symbol, turnover: +t.quoteVolume })), count);
-    const now = Date.now();
-    const assets = await pool(picked, 8, async ({ venue, base, mult }) => {
-      try {
-        const [klines, oiHist] = await Promise.all([
-          getJson<BinanceKline[]>(`${BINANCE}/fapi/v1/klines?symbol=${venue}&interval=5m&limit=${LOOKBACK_BARS}`),
-          getJson<BinanceOiHist[]>(`${BINANCE}/futures/data/openInterestHist?symbol=${venue}&period=5m&limit=${OI_BARS}`).catch(() => []),
-        ]);
-        return toAsset(venue, base, mult, klines.map(binanceKline), oiHist.map(o => ({ t: o.timestamp, oi: +o.sumOpenInterest * mult })), oiHist.at(-1) ? +oiHist.at(-1)!.sumOpenInterestValue : null, funding.get(venue) ?? null);
-      } catch {
-        return null;
-      }
-    });
-    const ok = assets.filter((a): a is AssetSeries => a != null);
-    if (ok.length < Math.min(10, picked.length)) throw new Error('Binance answered for too few perps');
-    await attachDeribit(ok);
-    return { market: 'crypto', source: 'Binance perps', live: true, asOf: now, benchmark: 'BTC', assets: ok };
-  },
+function createBinanceFeed(getJson: JsonRequest): CryptoFeed {
+  return {
+    async load(count) {
+      const [tickers, premium] = await Promise.all([
+        getJson<Array<{ symbol: string; quoteVolume: string; lastPrice: string }>>(`${BINANCE}/fapi/v1/ticker/24hr`),
+        getJson<Array<{ symbol: string; lastFundingRate: string }>>(`${BINANCE}/fapi/v1/premiumIndex`).catch(() => []),
+      ]);
+      const funding = new Map(premium.map(p => [p.symbol, +p.lastFundingRate]));
+      const picked = pickUniverse(tickers.map(t => ({ venue: t.symbol, turnover: +t.quoteVolume })), count);
+      const assets = await pool(picked, 8, async ({ venue, base, mult }) => {
+        try {
+          const [klines, oiHist] = await Promise.all([
+            getJson<BinanceKline[]>(`${BINANCE}/fapi/v1/klines?symbol=${venue}&interval=5m&limit=${LOOKBACK_BARS}`),
+            getJson<BinanceOiHist[]>(`${BINANCE}/futures/data/openInterestHist?symbol=${venue}&period=5m&limit=${OI_BARS}`).catch(() => []),
+          ]);
+          return toAsset(venue, base, mult, klines.map(binanceKline), oiHist.map(o => ({ t: o.timestamp, oi: +o.sumOpenInterest * mult })), oiHist.at(-1) ? +oiHist.at(-1)!.sumOpenInterestValue : null, funding.get(venue) ?? null);
+        } catch {
+          return null;
+        }
+      });
+      const ok = assets.filter((a): a is AssetSeries => a != null);
+      if (!ok.length || ok.length < Math.min(10, picked.length)) throw new Error('Binance answered for too few perps');
+      await attachDeribit(ok, getJson);
+      return { market: 'crypto', source: 'Binance perps', live: true, asOf: Date.now(), benchmark: 'BTC', assets: ok };
+    },
 
-  async refresh(data) {
-    const now = Date.now();
-    const premium = await getJson<Array<{ symbol: string; lastFundingRate: string }>>(`${BINANCE}/fapi/v1/premiumIndex`).catch(() => []);
-    const funding = new Map(premium.map(p => [p.symbol, +p.lastFundingRate]));
-    const assets = await pool(data.assets, 8, async a => {
-      const venue = a.venueSymbol ?? `${a.symbol}USDT`;
-      const mult = parseSymbol(venue)?.mult ?? 1;
-      try {
-        const [klines, oiHist] = await Promise.all([
-          getJson<BinanceKline[]>(`${BINANCE}/fapi/v1/klines?symbol=${venue}&interval=5m&limit=3`),
-          getJson<BinanceOiHist[]>(`${BINANCE}/futures/data/openInterestHist?symbol=${venue}&period=5m&limit=3`).catch(() => []),
-        ]);
-        return {
-          ...a,
-          candles: mergeBars(a.candles, klines.map(binanceKline).map(c => scaleCandle(c, mult)), LOOKBACK_BARS),
-          oi: mergeBars(a.oi ?? [], oiHist.map(o => ({ t: o.timestamp, oi: +o.sumOpenInterest * mult })), OI_BARS),
-          oiUsd: oiHist.at(-1) ? +oiHist.at(-1)!.sumOpenInterestValue : a.oiUsd,
-          funding: funding.get(venue) ?? a.funding,
-        };
-      } catch {
-        return a;
-      }
-    });
-    return { ...data, asOf: now, assets };
-  },
-};
+    async refresh(data) {
+      const premium = await getJson<Array<{ symbol: string; lastFundingRate: string }>>(`${BINANCE}/fapi/v1/premiumIndex`).catch(() => []);
+      const funding = new Map(premium.map(p => [p.symbol, +p.lastFundingRate]));
+      const assets = await pool(data.assets, 8, async a => {
+        const venue = a.venueSymbol ?? `${a.symbol}USDT`;
+        const mult = parseSymbol(venue)?.mult ?? 1;
+        try {
+          const [klines, oiHist] = await Promise.all([
+            getJson<BinanceKline[]>(`${BINANCE}/fapi/v1/klines?symbol=${venue}&interval=5m&limit=3`),
+            getJson<BinanceOiHist[]>(`${BINANCE}/futures/data/openInterestHist?symbol=${venue}&period=5m&limit=3`).catch(() => []),
+          ]);
+          return {
+            ...a,
+            candles: mergeBars(a.candles, freshCandles(klines.map(binanceKline).map(c => scaleCandle(c, mult))), LOOKBACK_BARS),
+            oi: mergeBars(a.oi ?? [], validOi(oiHist.map(o => ({ t: o.timestamp, oi: +o.sumOpenInterest * mult }))), OI_BARS),
+            oiUsd: oiHist.at(-1) ? +oiHist.at(-1)!.sumOpenInterestValue : a.oiUsd,
+            funding: funding.get(venue) ?? a.funding,
+          };
+        } catch {
+          return a;
+        }
+      });
+      return refreshedMarket(data, assets);
+    },
+  };
+}
+
+export const binanceFeed = createBinanceFeed(defaultJsonRequest);
 
 /* ---------------------------------------------------------------- Bybit */
 
@@ -148,14 +185,14 @@ const BYBIT = 'https://api.bybit.com';
 
 interface BybitList<T> { retCode: number; retMsg: string; result: { list: T[]; nextPageCursor?: string } }
 
-const bybitKlines = async (venue: string, limit: number): Promise<Candle[]> => {
+const bybitKlines = async (venue: string, limit: number, getJson: JsonRequest): Promise<Candle[]> => {
   const res = await getJson<BybitList<string[]>>(`${BYBIT}/v5/market/kline?category=linear&symbol=${venue}&interval=5&limit=${limit}`);
   if (res.retCode !== 0) throw new Error(res.retMsg);
   // newest first; Bybit reports no taker split
   return res.result.list.map(k => ({ t: +k[0], o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5] })).reverse();
 };
 
-const bybitOi = async (venue: string, limit: number): Promise<OIPoint[]> => {
+const bybitOi = async (venue: string, limit: number, getJson: JsonRequest): Promise<OIPoint[]> => {
   const out: OIPoint[] = [];
   let cursor = '';
   while (out.length < limit) {
@@ -173,52 +210,54 @@ const bybitOi = async (venue: string, limit: number): Promise<OIPoint[]> => {
 
 interface BybitTicker { symbol: string; turnover24h: string; fundingRate: string; openInterestValue: string }
 
-export const bybitFeed: CryptoFeed = {
-  async load(count) {
-    const tickers = await getJson<BybitList<BybitTicker>>(`${BYBIT}/v5/market/tickers?category=linear`);
-    if (tickers.retCode !== 0) throw new Error(tickers.retMsg);
-    const byVenue = new Map(tickers.result.list.map(t => [t.symbol, t]));
-    const picked = pickUniverse(tickers.result.list.map(t => ({ venue: t.symbol, turnover: +t.turnover24h })), count);
-    const now = Date.now();
-    const assets = await pool(picked, 6, async ({ venue, base, mult }) => {
-      try {
-        const [candles, oi] = await Promise.all([bybitKlines(venue, LOOKBACK_BARS), bybitOi(venue, OI_BARS).catch(() => [])]);
-        const t = byVenue.get(venue);
-        return toAsset(venue, base, mult, candles, oi.map(o => ({ ...o, oi: o.oi * mult })), t ? +t.openInterestValue : null, t ? +t.fundingRate : null);
-      } catch {
-        return null;
-      }
-    });
-    const ok = assets.filter((a): a is AssetSeries => a != null);
-    if (ok.length < Math.min(10, picked.length)) throw new Error('Bybit answered for too few perps');
-    await attachDeribit(ok);
-    return { market: 'crypto', source: 'Bybit perps', live: true, asOf: now, benchmark: 'BTC', assets: ok };
-  },
+function createBybitFeed(getJson: JsonRequest): CryptoFeed {
+  return {
+    async load(count) {
+      const tickers = await getJson<BybitList<BybitTicker>>(`${BYBIT}/v5/market/tickers?category=linear`);
+      if (tickers.retCode !== 0) throw new Error(tickers.retMsg);
+      const byVenue = new Map(tickers.result.list.map(t => [t.symbol, t]));
+      const picked = pickUniverse(tickers.result.list.map(t => ({ venue: t.symbol, turnover: +t.turnover24h })), count);
+      const assets = await pool(picked, 6, async ({ venue, base, mult }) => {
+        try {
+          const [candles, oi] = await Promise.all([bybitKlines(venue, LOOKBACK_BARS, getJson), bybitOi(venue, OI_BARS, getJson).catch(() => [])]);
+          const t = byVenue.get(venue);
+          return toAsset(venue, base, mult, candles, oi.map(o => ({ ...o, oi: o.oi * mult })), t ? +t.openInterestValue : null, t ? +t.fundingRate : null);
+        } catch {
+          return null;
+        }
+      });
+      const ok = assets.filter((a): a is AssetSeries => a != null);
+      if (!ok.length || ok.length < Math.min(10, picked.length)) throw new Error('Bybit answered for too few perps');
+      await attachDeribit(ok, getJson);
+      return { market: 'crypto', source: 'Bybit perps', live: true, asOf: Date.now(), benchmark: 'BTC', assets: ok };
+    },
 
-  async refresh(data) {
-    const now = Date.now();
-    const tickers = await getJson<BybitList<BybitTicker>>(`${BYBIT}/v5/market/tickers?category=linear`).catch(() => null);
-    const byVenue = new Map((tickers?.result.list ?? []).map(t => [t.symbol, t]));
-    const assets = await pool(data.assets, 6, async a => {
-      const venue = a.venueSymbol ?? `${a.symbol}USDT`;
-      const mult = parseSymbol(venue)?.mult ?? 1;
-      try {
-        const [candles, oi] = await Promise.all([bybitKlines(venue, 3), bybitOi(venue, 3).catch(() => [])]);
-        const t = byVenue.get(venue);
-        return {
-          ...a,
-          candles: mergeBars(a.candles, candles.map(c => scaleCandle(c, mult)), LOOKBACK_BARS),
-          oi: mergeBars(a.oi ?? [], oi.map(o => ({ ...o, oi: o.oi * mult })), OI_BARS),
-          oiUsd: t ? +t.openInterestValue : a.oiUsd,
-          funding: t ? +t.fundingRate : a.funding,
-        };
-      } catch {
-        return a;
-      }
-    });
-    return { ...data, asOf: now, assets };
-  },
-};
+    async refresh(data) {
+      const tickers = await getJson<BybitList<BybitTicker>>(`${BYBIT}/v5/market/tickers?category=linear`).catch(() => null);
+      const byVenue = new Map((tickers?.result.list ?? []).map(t => [t.symbol, t]));
+      const assets = await pool(data.assets, 6, async a => {
+        const venue = a.venueSymbol ?? `${a.symbol}USDT`;
+        const mult = parseSymbol(venue)?.mult ?? 1;
+        try {
+          const [candles, oi] = await Promise.all([bybitKlines(venue, 3, getJson), bybitOi(venue, 3, getJson).catch(() => [])]);
+          const t = byVenue.get(venue);
+          return {
+            ...a,
+            candles: mergeBars(a.candles, freshCandles(candles.map(c => scaleCandle(c, mult))), LOOKBACK_BARS),
+            oi: mergeBars(a.oi ?? [], validOi(oi.map(o => ({ ...o, oi: o.oi * mult }))), OI_BARS),
+            oiUsd: t ? +t.openInterestValue : a.oiUsd,
+            funding: t ? +t.fundingRate : a.funding,
+          };
+        } catch {
+          return a;
+        }
+      });
+      return refreshedMarket(data, assets);
+    },
+  };
+}
+
+export const bybitFeed = createBybitFeed(defaultJsonRequest);
 
 /* ---------------------------------------------------------------- Gate.io */
 
@@ -235,7 +274,7 @@ export const gateCandle = (k: GateCandle): Candle => {
   return { t: k.t * 1000, o: +k.o, h: +k.h, l: +k.l, c, v: c > 0 ? +k.sum / c : 0 };
 };
 
-async function gateStats(contract: string, from: number): Promise<GateStat[]> {
+async function gateStats(contract: string, from: number, getJson: JsonRequest): Promise<GateStat[]> {
   const out: GateStat[] = [];
   let cursor = Math.floor(from / 1000);
   for (let page = 0; page < 4; page++) {
@@ -252,65 +291,69 @@ export function withGateTaker(candles: Candle[], stats: GateStat[]): Candle[] {
   const share = new Map<number, number>();
   for (const s of stats) {
     const total = s.long_taker_size + s.short_taker_size;
-    if (total > 0) share.set(s.time * 1000, s.long_taker_size / total);
+    if (finiteNonnegative(s.time) && finiteNonnegative(s.long_taker_size) && finiteNonnegative(s.short_taker_size) && finitePositive(total)) share.set(s.time * 1000, s.long_taker_size / total);
   }
   return candles.map(c => (share.has(c.t) ? { ...c, tb: c.v * share.get(c.t)! } : c));
 }
 
-const gateOi = (stats: GateStat[]): OIPoint[] => stats.filter(s => s.open_interest > 0).map(s => ({ t: s.time * 1000, oi: s.open_interest }));
+const gateOi = (stats: GateStat[]): OIPoint[] => validOi(stats.map(s => ({ t: s.time * 1000, oi: s.open_interest })));
 
-export const gateFeed: CryptoFeed = {
-  async load(count) {
-    const tickers = await getJson<GateTicker[]>(`${GATE}/tickers`);
-    const byVenue = new Map(tickers.map(t => [t.contract.replace('_', ''), t]));
-    const picked = pickUniverse(tickers.map(t => ({ venue: t.contract.replace('_', ''), turnover: +t.volume_24h_quote })), count);
-    const now = Date.now();
-    const assets = await pool(picked, 4, async ({ venue, base, mult }) => {
-      const contract = byVenue.get(venue)!.contract;
-      try {
-        const [klines, stats] = await Promise.all([
-          getJson<GateCandle[]>(`${GATE}/candlesticks?contract=${contract}&interval=5m&limit=${LOOKBACK_BARS}`),
-          gateStats(contract, now - OI_BARS * BAR).catch(() => [] as GateStat[]),
-        ]);
-        const candles = withGateTaker(klines.map(gateCandle), stats);
-        const asset = toAsset(venue, base, mult, candles, gateOi(stats), stats.at(-1)?.open_interest_usd ?? null, +byVenue.get(venue)!.funding_rate);
-        if (asset) asset.venueSymbol = contract;
-        return asset;
-      } catch {
-        return null;
-      }
-    });
-    const ok = assets.filter((a): a is AssetSeries => a != null);
-    if (ok.length < Math.min(10, picked.length)) throw new Error('Gate answered for too few perps');
-    await attachDeribit(ok);
-    return { market: 'crypto', source: 'Gate.io perps', live: true, asOf: now, benchmark: 'BTC', assets: ok };
-  },
+function createGateFeed(getJson: JsonRequest): CryptoFeed {
+  return {
+    async load(count) {
+      const tickers = await getJson<GateTicker[]>(`${GATE}/tickers`);
+      const byVenue = new Map(tickers.map(t => [t.contract.replace('_', ''), t]));
+      const picked = pickUniverse(tickers.map(t => ({ venue: t.contract.replace('_', ''), turnover: +t.volume_24h_quote })), count);
+      const now = Date.now();
+      const assets = await pool(picked, 4, async ({ venue, base, mult }) => {
+        const contract = byVenue.get(venue)!.contract;
+        try {
+          const [klines, stats] = await Promise.all([
+            getJson<GateCandle[]>(`${GATE}/candlesticks?contract=${contract}&interval=5m&limit=${LOOKBACK_BARS}`),
+            gateStats(contract, now - OI_BARS * BAR, getJson).catch(() => [] as GateStat[]),
+          ]);
+          const candles = withGateTaker(klines.map(gateCandle), stats);
+          const asset = toAsset(venue, base, mult, candles, gateOi(stats), stats.at(-1)?.open_interest_usd ?? null, +byVenue.get(venue)!.funding_rate);
+          if (asset) asset.venueSymbol = contract;
+          return asset;
+        } catch {
+          return null;
+        }
+      });
+      const ok = assets.filter((a): a is AssetSeries => a != null);
+      if (!ok.length || ok.length < Math.min(10, picked.length)) throw new Error('Gate answered for too few perps');
+      await attachDeribit(ok, getJson);
+      return { market: 'crypto', source: 'Gate.io perps', live: true, asOf: Date.now(), benchmark: 'BTC', assets: ok };
+    },
 
-  async refresh(data) {
-    const now = Date.now();
-    const tickers = await getJson<GateTicker[]>(`${GATE}/tickers`).catch(() => [] as GateTicker[]);
-    const funding = new Map(tickers.map(t => [t.contract, +t.funding_rate]));
-    const assets = await pool(data.assets, 4, async a => {
-      const contract = a.venueSymbol ?? `${a.symbol}_USDT`;
-      try {
-        const [klines, stats] = await Promise.all([
-          getJson<GateCandle[]>(`${GATE}/candlesticks?contract=${contract}&interval=5m&limit=3`),
-          getJson<GateStat[]>(`${GATE}/contract_stats?contract=${contract}&interval=5m&from=${Math.floor((now - 20 * 60_000) / 1000)}&limit=6`).catch(() => [] as GateStat[]),
-        ]);
-        return {
-          ...a,
-          candles: mergeBars(a.candles, withGateTaker(klines.map(gateCandle), stats), LOOKBACK_BARS),
-          oi: mergeBars(a.oi ?? [], gateOi(stats), OI_BARS),
-          oiUsd: stats.at(-1)?.open_interest_usd ?? a.oiUsd,
-          funding: funding.get(contract) ?? a.funding,
-        };
-      } catch {
-        return a;
-      }
-    });
-    return { ...data, asOf: now, assets };
-  },
-};
+    async refresh(data) {
+      const now = Date.now();
+      const tickers = await getJson<GateTicker[]>(`${GATE}/tickers`).catch(() => [] as GateTicker[]);
+      const funding = new Map(tickers.map(t => [t.contract, +t.funding_rate]));
+      const assets = await pool(data.assets, 4, async a => {
+        const contract = a.venueSymbol ?? `${a.symbol}_USDT`;
+        try {
+          const [klines, stats] = await Promise.all([
+            getJson<GateCandle[]>(`${GATE}/candlesticks?contract=${contract}&interval=5m&limit=3`),
+            getJson<GateStat[]>(`${GATE}/contract_stats?contract=${contract}&interval=5m&from=${Math.floor((now - 20 * 60_000) / 1000)}&limit=6`).catch(() => [] as GateStat[]),
+          ]);
+          return {
+            ...a,
+            candles: mergeBars(a.candles, freshCandles(withGateTaker(klines.map(gateCandle), stats)), LOOKBACK_BARS),
+            oi: mergeBars(a.oi ?? [], gateOi(stats), OI_BARS),
+            oiUsd: stats.at(-1)?.open_interest_usd ?? a.oiUsd,
+            funding: funding.get(contract) ?? a.funding,
+          };
+        } catch {
+          return a;
+        }
+      });
+      return refreshedMarket(data, assets);
+    },
+  };
+}
+
+export const gateFeed = createGateFeed(defaultJsonRequest);
 
 /* ---------------------------------------------------------------- shared */
 
@@ -337,16 +380,17 @@ export function pickUniverse(rows: Array<{ venue: string; turnover: number }>, c
 }
 
 function toAsset(venue: string, base: string, mult: number, candles: Candle[], oi: OIPoint[], oiUsd: number | null, funding: number | null): AssetSeries | null {
-  if (candles.length < 12) return null;
+  const checked = freshCandles(candles.map(c => scaleCandle(c, mult)));
+  if (checked.length < 12) return null;
   const [name, sector] = CRYPTO_ASSETS[base] ?? [base, 'other'];
   return {
     symbol: base,
     venueSymbol: venue,
     name,
     sector,
-    candles: candles.map(c => scaleCandle(c, mult)),
-    oi: oi.filter(o => Number.isFinite(o.oi) && o.oi > 0),
-    oiUsd,
+    candles: checked,
+    oi: validOi(oi),
+    oiUsd: finiteNonnegative(oiUsd) ? oiUsd : null,
     funding: funding != null && Number.isFinite(funding) ? funding : null,
   };
 }
@@ -376,14 +420,14 @@ export function deribitStrikes(rows: Array<{ instrument_name: string; open_inter
   return { callVol, putVol, strikes: [...byStrike.values()].sort((a, b) => a[0] - b[0]) };
 }
 
-async function attachDeribit(assets: AssetSeries[]) {
+async function attachDeribit(assets: AssetSeries[], getJson: JsonRequest) {
   await Promise.all(['BTC', 'ETH'].map(async currency => {
     const asset = assets.find(a => a.symbol === currency);
     if (!asset) return;
     try {
       const res = await getJson<{ result: Array<{ instrument_name: string; open_interest: number; volume: number }> }>(`${DERIBIT}?currency=${currency}&kind=option`, undefined, 8000);
       const book = deribitStrikes(res.result, Date.now());
-      if (book.strikes.length) asset.options = book;
+      if (book.strikes.length) asset.options = { ...book, asOf: Date.now() };
     } catch {
       /* the walls fall back to volume levels */
     }
@@ -396,9 +440,13 @@ export type Exchange = 'binance' | 'bybit' | 'gate';
 export const FEEDS: Record<Exchange, CryptoFeed> = { binance: binanceFeed, bybit: bybitFeed, gate: gateFeed };
 
 /** Tries each exchange in turn (or only the one asked for) and returns the first that answers. */
-export async function loadCrypto(count: number, exchange: Exchange | 'auto' = 'auto'): Promise<{ data: MarketData; feed: CryptoFeed }> {
+export async function loadCrypto(count = 80, exchange: Exchange | 'auto' = 'auto', options: CryptoRequestOptions = {}): Promise<{ data: MarketData; feed: CryptoFeed }> {
   const errors: string[] = [];
-  const order = exchange === 'auto' ? Object.values(FEEDS) : [FEEDS[exchange]].filter((f): f is CryptoFeed => !!f);
+  const request = options.fetcher ? jsonRequester(options.fetcher) : null;
+  const feeds: Record<Exchange, CryptoFeed> = request
+    ? { binance: createBinanceFeed(request), bybit: createBybitFeed(request), gate: createGateFeed(request) }
+    : FEEDS;
+  const order = exchange === 'auto' ? Object.values(feeds) : [feeds[exchange]].filter((f): f is CryptoFeed => !!f);
   if (!order.length) throw new Error(`unknown exchange ${exchange}`);
   for (const feed of order) {
     try {

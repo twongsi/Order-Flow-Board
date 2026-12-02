@@ -1,7 +1,6 @@
 name: Tests
 
-# Runs the test suite on code changes and pull requests. It never deploys
-# anything and has no schedule.
+# Build and validate only. This workflow does not deploy or schedule collection.
 on:
   push:
     branches: [main]
@@ -25,7 +24,16 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npx vite build --logLevel warn
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install locked Node dependencies
+        run: npm ci
+      - name: Model, feed, API and paper execution regressions
+        run: npm test
+      - name: GII bridge regressions
+        run: python -m unittest discover -s integrations/gii -p "test_*.py" -v
+      - name: Typecheck and build the browser and Worker
+        run: npm run build
+      - name: Exercise the built Worker and research exports
+        run: node scripts/smoke-worker.mjs

@@ -1,5 +1,5 @@
 import type { MarketData } from '../../src/data/types';
-import { loadCrypto, type CryptoFeed } from '../../src/data/crypto';
+import { CRYPTO_STATUS_PREFIX, loadCrypto, type CryptoFeed } from '../../src/data/crypto';
 
 /**
  * Keeps the crypto board fresh: picks the most-traded perpetuals, then pulls
@@ -48,6 +48,16 @@ export class CryptoEngine {
     if (this.timer) clearTimeout(this.timer);
   }
 
+  private failed(message: string) {
+    this.status.phase = 'error';
+    this.status.lastError = message;
+    if (this.data) {
+      // Preserve the last successful asOf; polling the server is not a data refresh.
+      this.data = { ...this.data, live: false, note: `${CRYPTO_STATUS_PREFIX} refresh failed; showing the previous snapshot. ${message}` };
+      this.version++;
+    }
+  }
+
   private async reload() {
     try {
       const started = Date.now();
@@ -63,27 +73,28 @@ export class CryptoEngine {
       this.opts.log(`Crypto: ${data.assets.length} perps from ${data.source} in ${((Date.now() - started) / 1000).toFixed(0)}s`);
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);
-      this.status.lastError = this.opts.exchange === 'auto'
+      const message = this.opts.exchange === 'auto'
         ? 'none of the exchanges (Binance, Bybit, Gate.io) answered from this network. Retrying every 5 minutes'
         : `${this.opts.exchange} did not answer (${detail}). Retrying every 5 minutes`;
-      if (!this.data) this.status.phase = 'error';
+      this.failed(message);
       this.opts.log(`Crypto: could not load (${detail})`);
     }
   }
 
   private schedule() {
     if (this.stopped) return;
-    const wait = this.data ? this.opts.refreshSeconds * 1000 : 5 * 60_000;
+    const wait = this.data && this.status.phase !== 'error' ? this.opts.refreshSeconds * 1000 : 5 * 60_000;
     this.timer = setTimeout(async () => {
       if (!this.data || !this.feed || Date.now() - this.loadedAt > RELOAD_MS) await this.reload();
       else {
         try {
           this.data = await this.feed.refresh(this.data);
           this.version++;
+          this.status.phase = 'ready';
           this.status.lastRefresh = Date.now();
-          this.status.lastError = null;
+          this.status.lastError = this.data.note?.startsWith(CRYPTO_STATUS_PREFIX) ? this.data.note : null;
         } catch (e) {
-          this.status.lastError = e instanceof Error ? e.message : String(e);
+          this.failed(e instanceof Error ? e.message : String(e));
         }
       }
       this.schedule();

@@ -1,7 +1,7 @@
 {
   "name": "global-order-flow",
-  "version": "2.0.0",
-  "description": "Free, open-source order-flow board for the S&P 500 and crypto perpetuals: every name on one live screen, bulls above zero, bears below, with build-up, conviction checks, levels, a JSON API and an AI (MCP) connection.",
+  "version": "2.1.0",
+  "description": "Evidence-labelled market participation dashboard with audited signals and SET/mai research integration for GII.",
   "keywords": [
     "order-flow",
     "sp500",
@@ -18,11 +18,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/roan-maverick/Order-Flow-Board.git"
+    "url": "https://github.com/twongsi/Order-Flow-Board.git"
   },
-  "homepage": "https://github.com/roan-maverick/Order-Flow-Board#readme",
+  "homepage": "https://github.com/twongsi/Order-Flow-Board#readme",
   "bugs": {
-    "url": "https://github.com/roan-maverick/Order-Flow-Board/issues"
+    "url": "https://github.com/twongsi/Order-Flow-Board/issues"
   },
   "private": true,
   "type": "module",
@@ -32,14 +32,16 @@
   "scripts": {
     "start": "vite build --logLevel warn && tsx server/index.ts",
     "demo": "vite build --logLevel warn && tsx server/index.ts --demo",
-    "dev": "tsx server/index.ts --dev",
+    "dev": "node --import tsx server/index.ts --dev --hosted",
     "flow": "tsx scripts/flow.ts",
     "mcp": "node server/mcp.mjs",
     "paper-bot": "node examples/paper-bot.mjs",
     "update:sp500": "tsx scripts/update-sp500.ts",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node scripts/build-worker.mjs",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:local": "tsc --noEmit && vite build",
+    "dev:full": "tsx server/index.ts --dev"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -54,6 +56,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^4.7.0",
+    "esbuild": "0.25.12",
     "typescript": "5.8",
     "vite": "^6.4.5",
     "vitest": "^5.1.1"

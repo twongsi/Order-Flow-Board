@@ -8,4 +8,8 @@ dist
 flow.config.json
 # paper-bot output
 paper-trades.csv
+paper-trades-*.csv
 paper-state-*.json
+__pycache__/
+*.pyc
+gii-export/

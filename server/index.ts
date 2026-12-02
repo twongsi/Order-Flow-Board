@@ -5,6 +5,8 @@ import { gzipSync } from 'node:zlib';
 import { handleApi, VERSION } from './api';
 import { loadConfig, ROOT } from './config';
 import { Store } from './store';
+import { handleIntegrationApi } from './integration-api';
+import { ensureHostedMarket, hostedStore } from './hosted-market';
 
 /**
  * Global Order Flow: one local server for the board and its API.
@@ -13,11 +15,24 @@ import { Store } from './store';
  *   npm run dev    the same, with instant reload while you edit the code
  */
 const dev = process.argv.includes('--dev');
+const hosted = process.argv.includes('--hosted');
 const cfg = loadConfig();
+const cliArg = (name: string) => {
+  const index = process.argv.indexOf(name);
+  return index < 0 ? undefined : process.argv[index + 1];
+};
+const requestedPort = cliArg('--port');
+if (requestedPort !== undefined) {
+  const port = Number(requestedPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('--port must be between 1 and 65535');
+  cfg.port = port;
+}
+if (cliArg('--host')) cfg.host = cliArg('--host')!;
 if (process.argv.includes('--demo')) cfg.demo = true;
 const log = (m: string) => console.log(`${new Date().toLocaleTimeString('en-GB', { hour12: false })}  ${m}`);
 
-const store = new Store(cfg, log);
+const localStore = hosted ? null : new Store(cfg, log);
+const store = localStore ?? hostedStore;
 const dist = resolve(ROOT, 'dist');
 
 const TYPES: Record<string, string> = {
@@ -37,6 +52,14 @@ async function onApi(req: IncomingMessage, res: ServerResponse, url: URL) {
   if (req.method === 'OPTIONS') { res.writeHead(204, { ...cors, 'access-control-allow-methods': 'GET', 'access-control-allow-headers': '*' }); res.end(); return; }
   if (req.method !== 'GET' && req.method !== 'HEAD') { send(req, res, 405, JSON.stringify({ error: 'only GET' }), TYPES['.json'], cors); return; }
   try {
+    const integrated = await handleIntegrationApi(url);
+    if (integrated) {
+      res.writeHead(integrated.status, Object.fromEntries(integrated.headers));
+      res.end(req.method === 'HEAD' ? undefined : Buffer.from(await integrated.arrayBuffer()));
+      return;
+    }
+    const requestedMarket = /^\/api\/(?:market|flow)\/(us|crypto)(?:\/|$)/.exec(url.pathname);
+    if (hosted && requestedMarket) await ensureHostedMarket(requestedMarket[1] as 'us' | 'crypto');
     const r = handleApi(url.pathname, url.searchParams, store, req.headers['if-none-match']);
     const headers: Record<string, string> = { ...cors, ...(r.etag ? { etag: r.etag } : {}) };
     if (r.status === 304) { res.writeHead(304, headers); res.end(); return; }
@@ -110,10 +133,10 @@ async function main() {
     console.log('');
   });
 
-  await store.start();
+  await localStore?.start();
 
   const shutdown = async () => {
-    store.stop();
+    localStore?.stop();
     await vite?.close();
     server.close();
     process.exit(0);

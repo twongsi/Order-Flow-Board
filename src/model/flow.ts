@@ -1,5 +1,6 @@
 import type { AssetSeries, Candle, MarketData, MarketId, StrikeRow } from '../data/types';
 import { sectorLabel } from '../data/universe';
+import { finiteNonnegative, finitePositive, validCandle, validOi, validStrike } from '../data/quality';
 
 /**
  * The flow model: every asset read over a window, sorted onto a side (bullish,
@@ -15,7 +16,7 @@ import { sectorLabel } from '../data/universe';
  * open interest by strike (put wall / call wall).
  */
 
-export type WindowId = '24h' | '4h' | '1h' | 'day' | '15m';
+export type WindowId = '24h' | '4h' | '1h' | 'day' | '15m' | '5m';
 export type Side = 'bullish' | 'bearish' | 'rangebound';
 export type Dir = Exclude<Side, 'rangebound'>;
 
@@ -37,14 +38,17 @@ export const WINDOWS: Record<MarketId, WindowDef[]> = {
   us: [
     { id: 'day', label: 'Day', minutes: null, floor: 0.5, confirm: '1h', scope: 'since the previous close' },
     { id: '1h', label: '1h', minutes: 60, floor: 0.25, confirm: '15m', scope: 'over the last hour' },
-    { id: '15m', label: '15m', minutes: 15, floor: 0.12, confirm: '1h', scope: 'over the last 15 minutes' },
+    { id: '15m', label: '15m', minutes: 15, floor: 0.12, confirm: '5m', scope: 'over the last 15 minutes' },
   ],
 };
 
 /** Windows used only as the "shorter window agrees" check, not offered on the board. */
 const CHECK_ONLY: Record<MarketId, WindowDef[]> = {
-  crypto: [{ id: '15m', label: '15m', minutes: 15, floor: 0.12, confirm: '1h', scope: 'over the last 15 minutes' }],
-  us: [],
+  crypto: [
+    { id: '15m', label: '15m', minutes: 15, floor: 0.12, confirm: '5m', scope: 'over the last 15 minutes' },
+    { id: '5m', label: '5m', minutes: 5, floor: 0.05, confirm: '5m', scope: 'over the last 5 minutes' },
+  ],
+  us: [{ id: '5m', label: '5m', minutes: 5, floor: 0.05, confirm: '5m', scope: 'over the last 5 minutes' }],
 };
 
 export const windowDef = (market: MarketId, id: WindowId): WindowDef =>
@@ -140,6 +144,14 @@ export interface FlowAsset {
   profile: ProfileRow[];
   candles: Candle[]; // the window's candles, for the detail chart
   isBenchmark: boolean;
+  quality: {
+    /** Derived candle coverage, not a tick-level exchange timestamp. */
+    priceAsOf: number;
+    /** Lag against the supplied snapshot; consumers must also check wall-clock age. */
+    priceLagMs: number;
+    windowComplete: boolean;
+    warnings: string[];
+  };
 }
 
 export interface FlowSector {
@@ -169,10 +181,18 @@ export interface Flow {
   rangebound: FlowAsset[];
   sectors: FlowSector[];
   featured: { bullish: FlowAsset[]; bearish: FlowAsset[] };
+  quality: {
+    excluded: Array<{ symbol: string; reason: string }>;
+    priceLagLimitMs: number;
+    interpretation: 'heuristic-not-probability';
+  };
 }
 
 const MIN = 60_000;
 const BAR = 5 * MIN;
+/** Explicit data-quality policy, not an empirically fitted trading threshold. */
+export const PRICE_LAG_LIMIT_MS = 2 * BAR;
+const OPTION_VOLUME_LAG_LIMIT_MS = 15 * MIN;
 /** Big cards shown on each side of the board. */
 const CARDS_PER_SIDE = 3;
 /** How strength is mixed: 45% size of move, 35% conviction behind it, 20% checks held. */
@@ -180,8 +200,8 @@ const MIX_MOVE = 0.45;
 const MIX_CONVICTION = 0.35;
 const MIX_CHECKS = 0.2;
 
-export const pctOf = (now: number, from: number) => (from > 0 ? ((now - from) / from) * 100 : 0);
-const sign = (x: number | null | undefined, eps = 1e-9): -1 | 0 | 1 => (x == null || Math.abs(x) <= eps ? 0 : x > 0 ? 1 : -1);
+export const pctOf = (now: number, from: number) => (Number.isFinite(now) && finitePositive(from) ? ((now - from) / from) * 100 : NaN);
+const sign = (x: number | null | undefined, eps = 1e-9): -1 | 0 | 1 => (x == null || !Number.isFinite(x) || Math.abs(x) <= eps ? 0 : x > 0 ? 1 : -1);
 
 export function median(values: number[]): number {
   if (!values.length) return 0;
@@ -206,6 +226,7 @@ interface Slice {
   base: number;
   candles: Candle[];
   points: Point[];
+  complete: boolean;
 }
 
 /**
@@ -214,31 +235,42 @@ interface Slice {
  * day window), else the first bar's open.
  */
 export function sliceWindow(series: AssetSeries, start: number, asOf: number, usePrevClose: boolean): Slice | null {
-  const all = series.candles;
+  if (!Number.isFinite(start) || !Number.isFinite(asOf) || asOf <= start || series.candles.some(c => !finiteNonnegative(c.t))) return null;
+  // Snapshot calculations never read candles that start in the future.
+  const all = [...new Map(series.candles.filter(c => c.t < asOf).map(c => [c.t, c])).values()].sort((a, b) => a.t - b.t);
   if (!all.length) return null;
   const i = all.findIndex(c => c.t >= start);
   if (i < 0) return null;
-  const candles = all.slice(i).filter(c => c.t <= asOf);
-  if (!candles.length) return null;
+  const candles = all.slice(i);
+  if (!candles.length || candles.some(c => !validCandle(c))) return null;
+  const previous = i > 0 ? all[i - 1] : null;
+  if (previous && !validCandle(previous)) return null;
+  if (usePrevClose && series.prevClose != null && !finitePositive(series.prevClose)) return null;
   let base: number;
-  if (usePrevClose && series.prevClose && series.prevClose > 0) base = series.prevClose;
+  if (usePrevClose && finitePositive(series.prevClose)) base = series.prevClose;
   else if (i > 0) base = all[i - 1].c;
   else base = candles[0].o;
+  if (!finitePositive(base)) return null;
+  const startsOnTime = candles[0].t < start + BAR;
+  const baselineCovered = usePrevClose && finitePositive(series.prevClose)
+    || (previous ? previous.t + BAR >= start && candles[0].t - previous.t <= BAR : candles[0].t <= start);
+  const contiguous = candles.every((c, j) => j === 0 || c.t - candles[j - 1].t <= BAR);
+  const complete = startsOnTime && baselineCovered && contiguous;
   const points: Point[] = [{ t: candles[0].t, pct: 0 }];
-  for (const c of candles) points.push({ t: c.t + BAR, pct: pctOf(c.c, base) });
-  return { base, candles, points };
+  for (const c of candles) points.push({ t: Math.min(c.t + BAR, asOf), pct: pctOf(c.c, base) });
+  return { base, candles, points, complete };
 }
 
-/** Value of the OI series nearest at or before t (or the first after). */
+/** Only an observation at/before t, within the stated freshness tolerance. */
 function oiAt(series: AssetSeries, t: number): number | null {
-  const oi = series.oi;
+  const oi = validOi(series.oi ?? []);
   if (!oi?.length) return null;
-  let best: number | null = null;
+  let best: { t: number; oi: number } | null = null;
   for (const p of oi) {
-    if (p.t <= t) best = p.oi;
+    if (p.t <= t) best = p;
     else break;
   }
-  return best ?? oi[0].oi;
+  return best && t - best.t <= PRICE_LAG_LIMIT_MS ? best.oi : null;
 }
 
 /** Volume over [start, asOf] against what this asset usually trades over the same slots. */
@@ -249,11 +281,12 @@ function relativeVolume(series: AssetSeries, candles: Candle[], sessionOpen: num
   let usual = 0;
   for (const c of candles) {
     const slot = Math.floor((c.t - sessionOpen) / BAR);
-    if (slot < 0 || slot >= avg.length) continue;
+    // Missing/zero slot baselines must not inflate RVOL by shrinking its denominator.
+    if (slot < 0 || slot >= avg.length || !finitePositive(avg[slot])) return null;
     actual += c.v;
     usual += avg[slot];
   }
-  return usual > 0 ? actual / usual : null;
+  return finitePositive(usual) && Number.isFinite(actual / usual) ? actual / usual : null;
 }
 
 function buildUpOf(market: MarketId, dir: -1 | 0 | 1, oiChangePct: number | null, rvol: number | null): BuildUp {
@@ -273,7 +306,8 @@ function buildUpOf(market: MarketId, dir: -1 | 0 | 1, oiChangePct: number | null
 export function optionLevels(strikes: StrikeRow[], spot: number): { support: Level | null; resistance: Level | null } {
   let support: Level | null = null;
   let resistance: Level | null = null;
-  for (const [k, call, put] of strikes) {
+  if (!finitePositive(spot)) return { support, resistance };
+  for (const [k, call, put] of strikes.filter(validStrike)) {
     if (k <= spot && put > 0 && (!support || put > support.weight)) support = { price: k, weight: put, distancePct: pctOf(k, spot), kind: 'options' };
     if (k >= spot && call > 0 && (!resistance || call > resistance.weight)) resistance = { price: k, weight: call, distancePct: pctOf(k, spot), kind: 'options' };
   }
@@ -284,18 +318,22 @@ const PROFILE_BINS = 36;
 
 /** Volume by price over the candles: [low edge, volume] buckets. */
 export function volumeProfile(candles: Candle[], bins = PROFILE_BINS): { lo: number; step: number; vol: number[] } | null {
+  candles = candles.filter(validCandle);
+  if (!Number.isSafeInteger(bins) || bins < 1 || bins > 10_000) return null;
   if (candles.length < 6) return null;
   let lo = Infinity;
   let hi = -Infinity;
   for (const c of candles) { lo = Math.min(lo, c.l); hi = Math.max(hi, c.h); }
   if (!(hi > lo)) return null;
   const step = (hi - lo) / bins;
+  if (!finitePositive(step)) return null;
   const vol = new Array<number>(bins).fill(0);
   for (const c of candles) {
     const typical = (c.h + c.l + c.c) / 3;
     const b = Math.min(bins - 1, Math.max(0, Math.floor((typical - lo) / step)));
     vol[b] += c.v * typical;
   }
+  if (vol.some(v => !finiteNonnegative(v))) return null;
   return { lo, step, vol };
 }
 
@@ -327,9 +365,9 @@ export function volumeLevels(candles: Candle[], spot: number): { support: Level 
 }
 
 function profileRows(series: AssetSeries, spot: number, lookback: Candle[]): ProfileRow[] {
-  const strikes = series.options?.strikes;
+  const strikes = series.options?.strikes.filter(validStrike);
   if (strikes?.length) {
-    const sorted = [...strikes].sort((a, b) => a[0] - b[0]);
+    const sorted = strikes.filter(validStrike).sort((a, b) => a[0] - b[0]);
     const below = sorted.filter(r => r[0] <= spot).slice(-6);
     const above = sorted.filter(r => r[0] > spot).slice(0, 6);
     return [...below, ...above].map(([price, call, put]) => ({ price, left: put, right: call }));
@@ -345,12 +383,13 @@ function profileRows(series: AssetSeries, spot: number, lookback: Candle[]): Pro
 /** The 15-minute stretch where the most participation was added while price moved the side's way. */
 export function readZone(slice: Candle[], series: AssetSeries, dir: Dir, market: MarketId): Zone | null {
   const span = 3;
-  if (slice.length < span) return null;
+  if (slice.length < span || slice.some(c => !validCandle(c))) return null;
   const want = dir === 'bullish' ? 1 : -1;
   let best: { score: number; zone: Zone } | null = null;
   for (let end = span - 1; end < slice.length; end++) {
     const first = slice[end - span + 1];
     const last = slice[end];
+    if (last.t - first.t !== (span - 1) * BAR) continue;
     if (sign(last.c - first.o) !== want) continue;
     let score: number;
     if (market === 'crypto' && series.oi?.length) {
@@ -384,9 +423,17 @@ interface Raw {
   rvol: number | null;
   takerBuyShare: number | null;
   buildUp: BuildUp;
+  quality: FlowAsset['quality'];
+}
+
+function optionsVolumeFresh(series: AssetSeries, data: MarketData): boolean {
+  const at = series.options?.asOf;
+  return finiteNonnegative(at) && at <= data.asOf && data.asOf - at <= OPTION_VOLUME_LAG_LIMIT_MS
+    && (data.session == null || at >= data.session.open);
 }
 
 export function buildFlow(data: MarketData, windowId: WindowId, opts: { symbols?: ReadonlySet<string> } = {}): Flow {
+  if (!finiteNonnegative(data.asOf)) throw new Error('market asOf must be a finite timestamp');
   const win = windowDef(data.market, windowId);
   const start = windowStart(data, win);
   const confirmWin = windowDef(data.market, win.confirm);
@@ -394,31 +441,57 @@ export function buildFlow(data: MarketData, windowId: WindowId, opts: { symbols?
   const usePrev = win.minutes == null;
 
   const raws: Raw[] = [];
-  for (const series of data.assets) {
+  const excluded: Flow['quality']['excluded'] = [];
+  for (const input of data.assets) {
+    // Keep all secondary calculations (zones included) inside this snapshot.
+    const optionsInFuture = finiteNonnegative(input.options?.asOf) && input.options!.asOf! > data.asOf;
+    const series = {
+      ...input,
+      oi: validOi(input.oi ?? []).filter(p => p.t <= data.asOf),
+      options: optionsInFuture ? null : input.options,
+      oiUsd: input.oi?.some(p => Number.isFinite(p.t) && p.t > data.asOf) ? null : input.oiUsd,
+    };
     if (opts.symbols && !opts.symbols.has(series.symbol) && series.symbol !== data.benchmark) continue;
     const slice = sliceWindow(series, start, data.asOf, usePrev);
-    if (!slice) continue;
+    if (!slice) { excluded.push({ symbol: series.symbol, reason: 'invalid or unavailable price window' }); continue; }
+    if (!slice.complete && !usePrev) { excluded.push({ symbol: series.symbol, reason: 'incomplete requested price window' }); continue; }
     const last = slice.candles[slice.candles.length - 1];
+    const priceAsOf = Math.min(last.t + BAR, data.asOf);
+    const priceLagMs = Math.max(0, data.asOf - priceAsOf);
+    if (priceLagMs > PRICE_LAG_LIMIT_MS) { excluded.push({ symbol: series.symbol, reason: 'price bars exceed the snapshot freshness limit' }); continue; }
     const changePct = pctOf(last.c, slice.base);
+    if (!Number.isFinite(changePct)) { excluded.push({ symbol: series.symbol, reason: 'invalid price change' }); continue; }
     const side: Side = Math.abs(changePct) >= win.floor ? (changePct > 0 ? 'bullish' : 'bearish') : 'rangebound';
     const cSlice = sliceWindow(series, confirmStart, data.asOf, confirmWin.minutes == null);
-    const confirmPct = cSlice ? pctOf(last.c, cSlice.base) : null;
+    const confirmPct = cSlice?.complete ? pctOf(cSlice.candles[cSlice.candles.length - 1].c, cSlice.base) : null;
 
     let oiChangePct: number | null = null;
     if (series.oi?.length) {
       const a = oiAt(series, start);
-      const b = series.oi[series.oi.length - 1].oi;
-      if (a && a > 0) oiChangePct = pctOf(b, a);
+      const b = oiAt(series, priceAsOf);
+      if (a != null && b != null) {
+        const change = pctOf(b, a);
+        if (Number.isFinite(change)) oiChangePct = change;
+      }
     }
-    const rvol = data.market === 'us' ? relativeVolume(series, slice.candles, data.session?.open) : null;
+    const rvol = data.market === 'us' && slice.complete ? relativeVolume(series, slice.candles, data.session?.open) : null;
     let takerBuyShare: number | null = null;
     const vol = slice.candles.reduce((s, c) => s + c.v, 0);
     // Taker split over the bars that carry it, when they cover most of the window.
-    const withTaker = slice.candles.filter(c => c.tb != null);
+    const withTaker = slice.candles.filter(c => finiteNonnegative(c.tb) && c.tb <= c.v);
     const takerVol = withTaker.reduce((s, c) => s + c.v, 0);
-    if (vol > 0 && withTaker.length >= slice.candles.length * 0.8 && takerVol > 0) takerBuyShare = withTaker.reduce((s, c) => s + (c.tb ?? 0), 0) / takerVol;
+    if (vol > 0 && withTaker.length >= slice.candles.length * 0.8 && takerVol >= vol * 0.8) {
+      const share = withTaker.reduce((s, c) => s + (c.tb ?? 0), 0) / takerVol;
+      if (Number.isFinite(share) && share >= 0 && share <= 1) takerBuyShare = share;
+    }
     const buildUp = buildUpOf(data.market, sign(changePct), oiChangePct, rvol);
-    raws.push({ series, slice, changePct, side, confirmPct, oiChangePct, rvol, takerBuyShare, buildUp });
+    const warnings: string[] = [];
+    if (!slice.complete) warnings.push('Incomplete session bars: day change uses the previous close; volume confirmation unavailable.');
+    if (last.t + BAR > data.asOf) warnings.push('The latest 5-minute candle is still forming.');
+    if (priceLagMs > 0) warnings.push('Price bars lag this market snapshot.');
+    if (data.market === 'crypto' && oiChangePct == null) warnings.push('Open interest does not cover both window endpoints with fresh observations.');
+    raws.push({ series, slice, changePct, side, confirmPct, oiChangePct, rvol, takerBuyShare, buildUp,
+      quality: { priceAsOf, priceLagMs, windowComplete: slice.complete, warnings } });
   }
 
   // Sectors: the median move of their members.
@@ -438,7 +511,7 @@ export function buildFlow(data: MarketData, windowId: WindowId, opts: { symbols?
   const sectorOf = new Map(sectors.map(s => [s.id, s]));
 
   const bench = raws.find(r => r.series.symbol === data.benchmark) ?? null;
-  const calPuts = raws.map(r => cpRatio(r.series)).filter((x): x is number => x != null);
+  const calPuts = raws.filter(r => optionsVolumeFresh(r.series, data)).map(r => cpRatio(r.series)).filter((x): x is number => x != null);
   const cpMedian = calPuts.length >= 5 ? median(calPuts) : null;
 
   const assets: FlowAsset[] = raws.map(r => {
@@ -446,7 +519,7 @@ export function buildFlow(data: MarketData, windowId: WindowId, opts: { symbols?
     const last = slice.candles[slice.candles.length - 1];
     const spot = last.c;
     const isBenchmark = series.symbol === data.benchmark;
-    const dir: Dir | null = r.side === 'rangebound' ? (r.changePct >= 0 ? 'bullish' : 'bearish') : r.side;
+    const dir: Dir | null = r.side === 'rangebound' ? null : r.side;
     const sector = sectorOf.get(series.sector);
     const sectorUsable = sector && sector.symbols.length >= 3;
     const cp = cpRatio(series);
@@ -456,54 +529,60 @@ export function buildFlow(data: MarketData, windowId: WindowId, opts: { symbols?
     if (data.market === 'crypto') {
       checks.push({
         id: 'fresh', label: 'New positions opened with the move',
-        pass: r.oiChangePct == null ? null : r.buildUp.fresh && r.buildUp.dir === dir,
-        note: r.oiChangePct == null ? 'no open interest history from the venue' : `open interest ${fmtPct(r.oiChangePct)} with price ${fmtPct(r.changePct)}`,
+        pass: dir == null || r.oiChangePct == null ? null : r.buildUp.fresh && r.buildUp.dir === dir,
+        note: r.oiChangePct == null ? 'no fresh open interest at both window endpoints' : `open interest ${fmtPct(r.oiChangePct)} with price ${fmtPct(r.changePct)}; directional build-up is a heuristic`,
       });
     } else {
       checks.push({
         id: 'fresh', label: 'Heavy volume behind the move',
-        pass: r.rvol == null ? null : r.rvol >= 1,
+        pass: dir == null || r.rvol == null ? null : r.rvol >= 1,
         note: r.rvol == null ? 'no volume history to compare with' : `volume at ${r.rvol.toFixed(2)}× its usual pace for this time of day`,
       });
     }
     // 2. The shorter window agrees
     checks.push({
-      id: 'confirm', label: `The last ${confirmWin.label === '1h' ? 'hour' : confirmWin.label === '15m' ? '15 minutes' : confirmWin.label} agrees`,
-      pass: r.confirmPct == null ? null : sign(r.confirmPct, 1e-6) !== 0 && (r.confirmPct > 0) === (dir === 'bullish'),
+      id: 'confirm', label: `The last ${confirmWin.label === '1h' ? 'hour' : confirmWin.label === '15m' ? '15 minutes' : confirmWin.label === '5m' ? '5 minutes' : confirmWin.label} agrees`,
+      pass: dir == null || r.confirmPct == null ? null : Math.abs(r.confirmPct) >= confirmWin.floor && (r.confirmPct > 0) === (dir === 'bullish'),
       note: r.confirmPct == null ? 'not enough bars yet' : `${fmtPct(r.confirmPct)} ${confirmWin.scope}`,
     });
     // 3. Aggressor / options flow
     if (data.market === 'crypto') {
       checks.push({
         id: 'flow', label: dir === 'bullish' ? 'Aggressive buyers lead' : 'Aggressive sellers lead',
-        pass: r.takerBuyShare == null ? null : dir === 'bullish' ? r.takerBuyShare > 0.5 : r.takerBuyShare < 0.5,
+        pass: dir == null || r.takerBuyShare == null ? null : dir === 'bullish' ? r.takerBuyShare > 0.5 : r.takerBuyShare < 0.5,
         note: r.takerBuyShare == null ? 'this venue does not report taker volume' : `${(r.takerBuyShare * 100).toFixed(1)}% of volume was market buys`,
       });
     } else {
+      const optionsFresh = optionsVolumeFresh(series, data);
+      const comparable = win.id === 'day' && optionsFresh;
       checks.push({
-        id: 'flow', label: 'Options traders lean the same way',
-        pass: cp == null || cpMedian == null ? null : dir === 'bullish' ? cp > cpMedian : cp < cpMedian,
-        note: cp == null ? 'no options volume for this name' : `call/put volume ${cp.toFixed(2)} against a board median of ${cpMedian?.toFixed(2) ?? '—'}`,
+        id: 'flow', label: 'Session call/put volume proxy agrees',
+        pass: dir == null || !comparable || cp == null || cpMedian == null ? null : dir === 'bullish' ? cp > cpMedian : cp < cpMedian,
+        note: win.id !== 'day' ? 'session-total option volume cannot confirm an intraday window'
+          : !optionsFresh ? 'option-volume timestamp is missing, outside this session, future-dated or more than 15 minutes old'
+          : cp == null ? 'no usable options volume for this name'
+          : `call/put volume ${cp.toFixed(2)} against a board median of ${cpMedian?.toFixed(2) ?? '—'}; this does not identify buyer/seller direction`,
       });
     }
     // 4. The benchmark agrees
     checks.push({
       id: 'market', label: `${data.benchmark} moves the same way`,
-      pass: isBenchmark || !bench ? null : sign(bench.changePct, 1e-6) !== 0 && (bench.changePct > 0) === (dir === 'bullish'),
+      pass: dir == null || isBenchmark || !bench ? null : bench.side === dir,
       note: isBenchmark ? `this is the benchmark` : !bench ? `${data.benchmark} is not on the board` : `${data.benchmark} ${fmtPct(bench.changePct)} ${win.scope}`,
     });
     // 5. The sector agrees
     checks.push({
       id: 'sector', label: 'The sector agrees',
-      pass: !sectorUsable ? null : sector!.lean === dir,
+      pass: dir == null || !sectorUsable ? null : sector!.lean === dir,
       note: !sectorUsable ? 'too few names in the sector to say' : `${sector!.label} median ${fmtPct(sector!.changePct)}`,
     });
 
     const counted = checks.filter(c => c.pass != null);
     const held = counted.filter(c => c.pass).length;
 
-    const lookback = series.candles.filter(c => c.t > data.asOf - 2 * 1440 * MIN);
-    const levels = series.options?.strikes?.length ? optionLevels(series.options.strikes, spot) : volumeLevels(lookback, spot);
+    const lookback = series.candles.filter(c => c.t > data.asOf - 2 * 1440 * MIN && c.t < data.asOf && validCandle(c));
+    const strikes = series.options?.strikes.filter(validStrike) ?? [];
+    const levels = strikes.length ? optionLevels(strikes, spot) : volumeLevels(lookback, spot);
     const zone = r.side === 'rangebound' ? null : readZone(slice.candles, series, r.side, data.market);
 
     return {
@@ -520,8 +599,8 @@ export function buildFlow(data: MarketData, windowId: WindowId, opts: { symbols?
       oiChangePct: r.oiChangePct,
       rvol: r.rvol,
       takerBuyShare: r.takerBuyShare,
-      funding: series.funding ?? null,
-      oiValue: series.oiUsd ?? null,
+      funding: series.funding != null && Number.isFinite(series.funding) ? series.funding : null,
+      oiValue: finiteNonnegative(series.oiUsd) ? series.oiUsd : null,
       callPutRatio: cp,
       checks,
       checksHeld: held,
@@ -534,6 +613,7 @@ export function buildFlow(data: MarketData, windowId: WindowId, opts: { symbols?
       profile: profileRows(series, spot, lookback),
       candles: slice.candles,
       isBenchmark,
+      quality: r.quality,
     };
   });
 
@@ -571,13 +651,15 @@ export function buildFlow(data: MarketData, windowId: WindowId, opts: { symbols?
     rangebound,
     sectors,
     featured: { bullish: pick(bullish), bearish: pick(bearish) },
+    quality: { excluded, priceLagLimitMs: PRICE_LAG_LIMIT_MS, interpretation: 'heuristic-not-probability' },
   };
 }
 
 function cpRatio(series: AssetSeries): number | null {
   const o = series.options;
-  if (!o || o.callVol == null || o.putVol == null || !(o.putVol > 0)) return null;
-  return o.callVol / o.putVol;
+  if (!o || !finiteNonnegative(o.callVol) || !finitePositive(o.putVol)) return null;
+  const ratio = o.callVol / o.putVol;
+  return Number.isFinite(ratio) ? ratio : null;
 }
 
 /** How much participation moved with the side: fresh in full, closing at half. */

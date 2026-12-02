@@ -25,6 +25,8 @@ export interface MarketState {
   /** Why the board is showing the demo market, when it is. */
   fallback: string | null;
   updatedAt: number | null;
+  /** Provider/connection errors never switch the board to simulated prices. */
+  error?: string | null;
 }
 
 const POLL_LOADING = 2_500;
@@ -39,7 +41,7 @@ const empty: MarketState = { data: null, via: null, status: null, fallback: null
  * Loads a market and keeps it fresh.
  *  1. From the local server (npm start), which does the heavy lifting.
  *  2. Without a server (the page hosted on its own): crypto straight from the exchanges.
- *  3. Otherwise the simulated demo market, with a note saying why.
+ *  3. Report an unavailable source; simulation is an explicit opt-in only.
  */
 export function useMarket(market: MarketId): MarketState {
   const [state, setState] = useState<MarketState>(empty);
@@ -50,6 +52,7 @@ export function useMarket(market: MarketId): MarketState {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let etag: string | null = null;
+    dataRef.current = null;
     setState(empty);
 
     const later = (fn: () => void, ms: number) => {
@@ -68,8 +71,16 @@ export function useMarket(market: MarketId): MarketState {
       later(tick, DEMO_TICK);
     };
 
+    const unavailable = (message: string) => {
+      if (cancelled) return;
+      etag = null;
+      setState(s => ({ ...s, data: s.data ? { ...s.data, live: false } : null,
+        error: message, status: { ...(s.status ?? { mode: 'live' }), phase: 'error', message } }));
+      later(poll, POLL_READY[market]);
+    };
+
     const direct = async (why: string) => {
-      if (market !== 'crypto') return demo(why);
+      if (market !== 'crypto') return unavailable(why);
       let feed: CryptoFeed;
       try {
         const loaded = await loadCrypto(DIRECT_COUNT);
@@ -77,15 +88,18 @@ export function useMarket(market: MarketId): MarketState {
         feed = loaded.feed;
         setState({ data: loaded.data, via: 'direct', status: null, fallback: null, updatedAt: Date.now() });
       } catch (e) {
-        return demo(`the exchanges are not reachable from this network (${e instanceof Error ? e.message : e})`);
+        return unavailable(`The exchanges are not reachable (${e instanceof Error ? e.message : e}).`);
       }
       const tick = async () => {
         const current = dataRef.current;
         if (current) {
           try {
             const next = await feed.refresh(current);
-            if (!cancelled) setState(s => ({ ...s, data: next, updatedAt: Date.now() }));
-          } catch { /* keep the last board */ }
+            if (!cancelled) setState(s => ({ ...s, data: next, error: null, updatedAt: Date.now() }));
+          } catch {
+            unavailable('Refresh failed. The last successful observations are retained.');
+            return later(() => void direct('Retrying the direct exchange source.'), DIRECT_REFRESH);
+          }
         }
         later(tick, DIRECT_REFRESH);
       };
@@ -95,28 +109,30 @@ export function useMarket(market: MarketId): MarketState {
     const poll = async () => {
       let res: Response;
       try {
-        res = await fetch(`${import.meta.env.BASE_URL}api/market/${market}`, { headers: etag ? { 'if-none-match': etag } : {}, cache: 'no-store' });
+        res = await fetch(`${import.meta.env.BASE_URL}api/market/${market}`, { headers: etag ? { 'if-none-match': etag } : {}, cache: 'no-store', signal: AbortSignal.timeout(45_000) });
       } catch {
-        if (dataRef.current) return later(poll, POLL_READY[market]); // the server blinked; keep the board
-        return direct('no local server');
+        if (dataRef.current) return unavailable('Connection lost. Displaying the last successful observations.');
+        return direct('The market API is unavailable. Retry shortly or choose the explicit demo.');
       }
       if (cancelled) return;
       const type = res.headers.get('content-type') ?? '';
       if (res.status === 304) return later(poll, POLL_READY[market]);
       if (!type.includes('json')) {
         // No API here: the page is hosted on its own (or the dev server runs without the API).
-        if (dataRef.current) return;
-        return direct('no local server');
+        if (dataRef.current) return unavailable('The market API returned an unexpected response.');
+        return direct('The market API is unavailable.');
       }
-      const body = (await res.json()) as { status: ServerStatus; data: MarketData | null };
+      let body: { status: ServerStatus; data: MarketData | null };
+      try { body = await res.json(); } catch { return unavailable('The market API returned invalid JSON.'); }
+      if (!body?.status || typeof body.status.phase !== 'string') return unavailable('The market API returned an invalid snapshot.');
       if (cancelled) return;
       etag = res.headers.get('etag');
       if (body.data) {
-        setState({ data: body.data, via: 'server', status: body.status, fallback: null, updatedAt: Date.now() });
+        setState({ data: body.data, via: 'server', status: body.status, fallback: null, error: body.status.phase === 'error' ? body.status.message : null, updatedAt: Date.now() });
         return later(poll, body.status.phase === 'loading' ? POLL_LOADING * 2 : POLL_READY[market]);
       }
       if (body.status.phase === 'error' || body.status.phase === 'off') {
-        return demo(body.status.message ?? 'the server could not load this market');
+        return unavailable(body.status.message ?? 'The provider could not load this market.');
       }
       setState(s => ({ ...s, status: body.status, via: 'server' }));
       later(poll, POLL_LOADING);

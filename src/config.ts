@@ -1,8 +1,8 @@
 /** Everything that names the product. Change these to rebrand the board. */
 export const BRAND = {
-  name: 'Global Order Flow',
-  tagline: 'Where the world’s money is flowing, live.',
-  author: 'Roan Maverick',
+  name: 'GII · Market Flow',
+  tagline: 'Market participation, with evidence and context.',
+  author: 'Twong · based on Roan Maverick',
   authorUrl: 'https://github.com/roan-maverick',
-  repoUrl: 'https://github.com/roan-maverick/Order-Flow-Board',
+  repoUrl: 'https://github.com/twongsi/Order-Flow-Board',
 };

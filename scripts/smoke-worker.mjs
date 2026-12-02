@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict';
+import worker from '../dist/server/index.js';
+
+const get = path => worker.fetch(new Request(`https://worker.test${path}`));
+const home = await get('/');
+assert.equal(home.status, 200);
+const html = await home.text();
+const scripts = [...html.matchAll(/(?:src|href)="(\/assets\/[^\"]+)"/g)].map(m => m[1]);
+assert.ok(scripts.length >= 2, 'built HTML must reference JS and CSS');
+for (const asset of scripts) assert.equal((await get(asset)).status, 200, asset);
+const thai = await (await get('/api/thai')).json();
+assert.equal(thai.schemaVersion, 'gii-thai-board/v1');
+assert.ok(thai.assets.length > 0);
+assert.equal(thai.gii.ordersEnabled, false);
+const csv = await get('/api/gii/export?symbol=BCP');
+assert.equal(csv.status, 200);
+assert.ok((await csv.text()).startsWith('Date,Open,High,Low,Close,Adj Close,Volume'));
+assert.equal((await get('/missing-file.js')).status, 404);
+assert.equal((await worker.fetch(new Request('https://worker.test/api/thai', { method: 'POST' }))).status, 405);
+const head = await worker.fetch(new Request('https://worker.test/api/thai', { method: 'HEAD' }));
+assert.equal((await head.text()).length, 0);
+console.log(JSON.stringify({ result: 'PASS', assets: scripts.length, thaiAssets: thai.assets.length, rows: thai.assets.reduce((n, a) => n + a.bars.length, 0), checked: ['HTML', 'JS/CSS', 'Thai evidence', 'GII CSV', '404', 'read-only methods', 'HEAD'] }));

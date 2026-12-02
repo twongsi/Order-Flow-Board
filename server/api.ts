@@ -22,7 +22,7 @@ export interface ApiResponse {
   etag?: string;
 }
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.1.0';
 
 const isMarket = (m: string): m is MarketId => m === 'us' || m === 'crypto';
 
@@ -30,7 +30,7 @@ function error(status: number, message: string, extra: Record<string, unknown> =
   return { status, body: { error: message, ...extra } };
 }
 
-export function handleApi(path: string, query: URLSearchParams, store: Store, ifNoneMatch?: string): ApiResponse {
+export function handleApi(path: string, query: URLSearchParams, store: Pick<Store, 'snapshot' | 'flow'>, ifNoneMatch?: string): ApiResponse {
   let parts: string[];
   try {
     parts = path.replace(/^\/api\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
@@ -51,6 +51,8 @@ export function handleApi(path: string, query: URLSearchParams, store: Store, if
           '/api/flow/{market}?format=text': 'a plain-text brief to paste into an AI chat',
           '/api/flow/{market}/{SYMBOL}': 'one name in full, with 5-minute candles',
           '/api/market/{market}': 'the raw market file the board is drawn from',
+          '/api/thai': 'SET/mai research snapshot with explicit bar frequency and provenance',
+          '/api/gii/export': 'GII-compatible weekly CSV; research inputs only',
         },
         parameters: {
           window: { us: WINDOWS.us.map(w => w.id), crypto: WINDOWS.crypto.map(w => w.id) },
@@ -91,7 +93,7 @@ export function handleApi(path: string, query: URLSearchParams, store: Store, if
       return error(503, snap.status.message ?? 'still loading, try again shortly', { status: snap.status });
     }
     const { flow, snapshot } = result;
-    const meta = { universe: universeDef(market, universe).label, marketOpen: snapshot.data?.marketOpen, sessionDate: snapshot.data?.sessionDate };
+    const meta = { universe: snapshot.data?.coverage?.universe === 'WATCHLIST' ? 'Hosted watchlist (limited market coverage)' : universeDef(market, universe).label, marketOpen: snapshot.data?.marketOpen, sessionDate: snapshot.data?.sessionDate, coverage: snapshot.data?.coverage };
     const text = query.get('format') === 'text';
 
     if (parts[2]) {
