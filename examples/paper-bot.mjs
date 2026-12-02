@@ -1,109 +1,118 @@
 #!/usr/bin/env node
-/**
- * A paper-trading bot built on the board. It uses fake money only and
- * places no real orders.
- *
- * It shows the whole loop of a simple trading system, so you can change the
- * rules and watch what happens before you ever risk money:
- *
- *   1. Every few minutes, ask the board for its strongest setups.
- *   2. "Enter" a paper trade on new ones: long the bullish names, short the
- *      bearish ones. The stop sits at the board's support (longs) or
- *      resistance (shorts); the target is twice the risk.
- *   3. Check open trades on every round: close them at the stop, the target,
- *      or the end of the session.
- *   4. Log every trade to paper-trades.csv and print the running score.
- *
- * Run it (with the board already running via npm start):
- *
- *   node examples/paper-bot.mjs              US stocks
- *   node examples/paper-bot.mjs crypto       crypto perpetuals
- *
- * Settings (environment variables): FLOW_URL, EVERY_MINUTES (default 5),
- * MIN_CHECKS (default 4), MAX_OPEN (default 5), RISK_USD (default 100 per trade).
- *
- * Nothing here is investment advice, and a rule that looks good on paper
- * can still lose money live. Test for weeks, on paper, before anything else.
- */
-import { appendFile, readFile, writeFile } from 'node:fs/promises';
+/** Forward PAPER trading only. See docs/PAPER_TRADING_VALIDATION.md. */
+import { readFile, writeFile, rename } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { readConfig, newState, validateState, boardProblem, detailData, createSignal, fillPending, evaluateTrade, equity, csv } from './paper-engine.mjs';
 
-const MARKET = process.argv[2] === 'crypto' ? 'crypto' : 'us';
-const BASE = (process.env.FLOW_URL ?? 'http://127.0.0.1:5199').replace(/\/$/, '');
-const EVERY = Number(process.env.EVERY_MINUTES ?? 5) * 60_000;
-const MIN_CHECKS = Number(process.env.MIN_CHECKS ?? 4);
-const MAX_OPEN = Number(process.env.MAX_OPEN ?? 5);
-const RISK_USD = Number(process.env.RISK_USD ?? 100);
-const REWARD_TO_RISK = 2;
-const STATE = `paper-state-${MARKET}.json`;
-const LOG = 'paper-trades.csv';
-
-const get = async path => {
-  const res = await fetch(`${BASE}${path}`);
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-  return res.json();
-};
-
-const state = existsSync(STATE) ? JSON.parse(await readFile(STATE, 'utf8')) : { open: [], closed: [] };
-if (!existsSync(LOG)) await writeFile(LOG, 'closed_at,market,symbol,direction,entry,exit,stop,target,qty,pnl_usd,reason\n');
-
-/** A setup becomes a paper trade only if the board gives it a level to lean on. */
-function plan(a) {
-  const long = a.side === 'bullish';
-  const level = long ? a.support?.price : a.resistance?.price;
-  if (!level) return null;
-  const risk = long ? a.price - level : level - a.price;
-  if (!(risk > 0) || risk / a.price > 0.08) return null; // stop too far: skip
-  const target = long ? a.price + risk * REWARD_TO_RISK : a.price - risk * REWARD_TO_RISK;
-  return { symbol: a.symbol, direction: long ? 'long' : 'short', entry: a.price, stop: level, target, qty: RISK_USD / risk, openedAt: new Date().toISOString(), why: `${a.buildUp.label}, ${a.conviction.held}/${a.conviction.counted} checks` };
+export async function saveState(state, statePath, logPath) {
+  // State is authoritative. Rebuild CSV so a restart cannot append duplicate
+  // fills or resurrect positions closed at session end.
+  const tmp = `${statePath}.tmp`;
+  await writeFile(tmp, JSON.stringify(state, null, 2) + '\n');
+  await rename(tmp, statePath);
+  const logTmp = `${logPath}.tmp`;
+  await writeFile(logTmp, csv(state));
+  await rename(logTmp, logPath);
 }
 
-async function close(t, price, reason) {
-  const pnl = (t.direction === 'long' ? price - t.entry : t.entry - price) * t.qty;
-  state.open = state.open.filter(x => x !== t);
-  state.closed.push({ ...t, exit: price, pnl, reason, closedAt: new Date().toISOString() });
-  await appendFile(LOG, [new Date().toISOString(), MARKET, t.symbol, t.direction, t.entry, price, t.stop, t.target.toFixed(4), t.qty.toFixed(4), pnl.toFixed(2), reason].join(',') + '\n');
-  console.log(`  closed ${t.direction} ${t.symbol} at ${price} (${reason}): ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`);
-}
-
-async function round() {
-  const board = await get(`/api/flow/${MARKET}?minChecks=${MIN_CHECKS}&fresh=true&limit=40`);
-  const time = new Date().toLocaleTimeString();
-  console.log(`\n${time}  ${board.counts.bullish} up / ${board.counts.bearish} down · ${board.marketOpen === false ? 'market closed' : 'market open'}`);
-
-  // 1. Manage open trades.
-  for (const t of [...state.open]) {
-    let a;
-    try { a = await get(`/api/flow/${MARKET}/${encodeURIComponent(t.symbol)}`); } catch { continue; }
-    const p = a.price;
-    const hitStop = t.direction === 'long' ? p <= t.stop : p >= t.stop;
-    const hitTarget = t.direction === 'long' ? p >= t.target : p <= t.target;
-    if (hitStop) await close(t, t.stop, 'stop');
-    else if (hitTarget) await close(t, t.target, 'target');
-    else if (MARKET === 'us' && board.marketOpen === false) await close(t, p, 'session end');
+export async function runRound({ state, market, config, get, now = Date.now(), persist = async () => {} }) {
+  const issues = [];
+  try {
+    const health = await get('/api/health');
+    const board = await get(`/api/flow/${market}?minChecks=${config.minChecks}&fresh=true&limit=40`);
+    const status = health.markets?.[market];
+    const managementProblem = boardProblem(board, status, market, now, config, false);
+    if (managementProblem) { issues.push(managementProblem); return; }
+    const cache = new Map();
+    const details = async symbol => {
+      if (cache.has(symbol)) return cache.get(symbol);
+      try {
+        const detail = await get(`/api/flow/${market}/${encodeURIComponent(symbol)}`);
+        const data = detail.symbol === symbol ? detailData(detail, board.asOf, now, config) : { problem: 'symbol response does not match the requested instrument' };
+        const result = { detail, data };
+        cache.set(symbol, result);
+        return result;
+      } catch (e) {
+        const result = { detail: null, data: { problem: `${symbol}: ${e instanceof Error ? e.message : e}` } };
+        cache.set(symbol, result);
+        return result;
+      }
+    };
+    // Fill reserved orders before releasing capital from later-known exits.
+    for (const order of [...state.pending]) {
+      const { data } = await details(order.symbol);
+      if (data.problem) { issues.push(`${order.symbol}: ${data.problem}`); continue; }
+      const result = fillPending(order, data, now);
+      if (result.wait) {
+        if (board.marketOpen === false && market === 'us') {
+          state.pending = state.pending.filter(o => o.id !== order.id);
+          issues.push(`${order.symbol}: pending signal cancelled at session close`);
+        }
+        continue;
+      }
+      state.pending = state.pending.filter(o => o.id !== order.id);
+      if (result.trade) state.open.push(result.trade);
+      else issues.push(`${order.symbol}: ${result.cancel}`);
+    }
+    let portfolioComplete = true;
+    for (const trade of [...state.open]) {
+      const { data } = await details(trade.symbol);
+      if (data.problem) { issues.push(`${trade.symbol}: ${data.problem}`); portfolioComplete = false; continue; }
+      const result = evaluateTrade(trade, data, market === 'us' && board.marketOpen === false);
+      state.open = state.open.filter(t => t.id !== trade.id);
+      if (result.closed) state.closed.push(result.closed);
+      else state.open.push(result.open);
+    }
+    const openingProblem = boardProblem(board, status, market, now, config, true);
+    if (openingProblem) { issues.push(openingProblem); return; }
+    if (!portfolioComplete) { issues.push('new signals paused: an existing position could not be valued'); return; }
+    const exited = new Set(state.closed.filter(t => t.closedAt >= now - config.maxAgeMs).map(t => t.symbol));
+    for (const candidate of board.results) {
+      if (state.open.length + state.pending.length >= config.maxOpen) break;
+      if (candidate.isBenchmark || exited.has(candidate.symbol)) continue;
+      const { detail, data } = await details(candidate.symbol);
+      if (data.problem) { issues.push(`${candidate.symbol}: ${data.problem}`); continue; }
+      const result = createSignal(detail, state, market, now, config);
+      if (result.order) state.pending.push(result.order);
+    }
+  } catch (e) {
+    issues.push(e instanceof Error ? e.message : String(e));
+  } finally {
+    state.lastRoundAt = new Date(now).toISOString();
+    state.lastIssues = issues;
+    // Persist unavailable data, closed markets and exceptions as well.
+    await persist(state);
   }
-
-  // 2. Open new ones (US: only while the market is open).
-  if (MARKET === 'us' && board.marketOpen === false) return;
-  const held = new Set(state.open.map(t => t.symbol));
-  for (const a of board.results.filter(a => a.side !== 'rangebound' && !a.isBenchmark)) {
-    if (state.open.length >= MAX_OPEN) break;
-    if (held.has(a.symbol)) continue;
-    const t = plan(a);
-    if (!t) continue;
-    state.open.push(t);
-    console.log(`  opened ${t.direction} ${t.symbol} at ${t.entry} · stop ${t.stop} · target ${t.target.toFixed(4)} · ${t.why}`);
-  }
-
-  const total = state.closed.reduce((s, t) => s + t.pnl, 0);
-  const wins = state.closed.filter(t => t.pnl > 0).length;
-  console.log(`  open ${state.open.length} · closed ${state.closed.length} · won ${wins} · paper P&L ${total >= 0 ? '+' : ''}$${total.toFixed(2)}`);
-  await writeFile(STATE, JSON.stringify(state, null, 1));
 }
 
-console.log(`Paper bot on the ${MARKET === 'us' ? 'US' : 'crypto'} board · every ${EVERY / 60_000} min · min ${MIN_CHECKS} checks · $${RISK_USD} risk per trade. Fake money only. Ctrl+C to stop.`);
-const loop = async () => {
-  try { await round(); } catch (e) { console.log(`  board not reachable (${e.message}). Is "npm start" running?`); }
-  setTimeout(loop, EVERY);
-};
-loop();
+async function main() {
+  if (process.argv[2] && !['us', 'crypto'].includes(process.argv[2])) throw new Error('Use us or crypto. Thai research snapshots are not paper execution feeds.');
+  const market = process.argv[2] ?? 'us';
+  const config = readConfig(process.env);
+  const base = (process.env.FLOW_URL ?? 'http://127.0.0.1:5199').replace(/\/$/, '');
+  const statePath = `paper-state-${market}.json`, logPath = `paper-trades-${market}.csv`;
+  const state = existsSync(statePath) ? validateState(JSON.parse(await readFile(statePath, 'utf8'))) : newState(config);
+  if (state.initialEquity !== config.initialEquity) throw new Error('INITIAL_EQUITY_USD differs from the saved experiment. Preserve the existing state before starting a separate experiment.');
+  const get = async path => {
+    const res = await fetch(`${base}${path}`, { signal: AbortSignal.timeout(20_000), cache: 'no-store' });
+    if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
+    return res.json();
+  };
+  console.log(`PAPER ONLY · ${market} · initial equity $${config.initialEquity} · assumed fees/slippage ${config.feeBps}/${config.slippageBps} bps per side`);
+  console.log(`Signals enter on the next 5-minute bar. CSV: ${logPath}. No broker connection or real orders.`);
+  let stopped = false, timer;
+  const stop = () => { stopped = true; clearTimeout(timer); };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  const loop = async () => {
+    await runRound({ state, market, config, get, persist: s => saveState(s, statePath, logPath) });
+    const pnl = state.closed.reduce((sum, t) => sum + t.netPnl, 0);
+    console.log(`${state.lastRoundAt} · pending ${state.pending.length} · open ${state.open.length} · closed ${state.closed.length} · net realized $${pnl.toFixed(2)} · marked equity $${equity(state).toFixed(2)}`);
+    for (const issue of state.lastIssues) console.log(`  ${issue}`);
+    if (!stopped) timer = setTimeout(() => { void loop().catch(e => { console.error(e); process.exitCode = 1; }); }, config.everyMinutes * 60_000);
+  };
+  await loop();
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  main().catch(e => { console.error(e instanceof Error ? e.message : e); process.exitCode = 1; });

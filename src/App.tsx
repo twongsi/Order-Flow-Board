@@ -14,6 +14,7 @@ import { H, W } from './ui/geometry';
 import { clock, dayLabel, zoneName } from './ui/format';
 import { applyTheme, PALETTES, type Theme } from './ui/palette';
 import { PaletteContext, usePalette } from './ui/usePalette';
+import { ThaiBoard } from './ui/ThaiBoard';
 
 const MARKETS: Array<{ id: MarketId; label: string; long: string }> = [
   { id: 'us', label: 'US Stocks', long: 'US stocks' },
@@ -56,6 +57,10 @@ function useNow(ms = 30_000) {
 }
 
 export function App() {
+  return new URLSearchParams(location.search).get('m') === 'th' ? <ThaiBoard /> : <GlobalBoard />;
+}
+
+function GlobalBoard() {
   const init = useMemo(initial, []);
   const [market, setMarket] = useState<MarketId>(init.market);
   const [windowId, setWindowId] = useState<WindowId>(() => pickWindow(init.market, init.win));
@@ -69,6 +74,8 @@ export function App() {
   const wide = useWide();
   const now = useNow();
   const state = useMarket(market);
+  const watchlist = state.data?.coverage?.universe === 'WATCHLIST';
+  const universeLabel = watchlist ? `Watchlist · ${state.data?.assets.length ?? 0} loaded` : universeDef(market, universe).label;
 
   useLayoutEffect(() => {
     applyTheme(theme);
@@ -152,14 +159,14 @@ export function App() {
 
   const copyForAi = useCallback(async () => {
     if (!flow) return;
-    const text = boardText(flow, { universe: universeDef(market, universe).label, marketOpen: state.data?.marketOpen, sessionDate: state.data?.sessionDate });
+    const text = boardText(flow, { universe: universeLabel, marketOpen: state.data?.marketOpen, sessionDate: state.data?.sessionDate, coverage: state.data?.coverage });
     try {
       await navigator.clipboard.writeText(text);
       setToast('Copied. Paste it into ChatGPT, Claude or any AI chat and ask your question.');
     } catch {
       setToast('Your browser blocked the clipboard. Open /api/flow/' + market + '?format=text instead.');
     }
-  }, [flow, market, universe, state.data]);
+  }, [flow, market, universeLabel, state.data]);
 
   const marketLong = MARKETS.find(m => m.id === market)!.long;
   const sessionLabel = state.data?.sessionDate ? dayLabel(Date.parse(`${state.data.sessionDate}T16:00:00Z`), 'UTC') : flow ? dayLabel(flow.asOf, timeZone) : '';
@@ -174,8 +181,9 @@ export function App() {
           </a>
           <div className="controls">
             <Segmented value={market} options={MARKETS.map(m => ({ value: m.id, label: m.label }))} onChange={switchMarket} strong />
+            <a className="btn market-link" href="?m=th">SET / mai</a>
             <Segmented value={windowId} options={WINDOWS[market].map(w => ({ value: w.id, label: w.label, title: w.scope }))} onChange={v => setWindowId(v)} />
-            <Segmented value={universe} options={UNIVERSES[market].map(u => ({ value: u.id, label: u.label, title: u.hint }))} onChange={v => setUniverse(v)} />
+            {watchlist ? <span className="watchlist-label">{universeLabel}</span> : <Segmented value={universe} options={UNIVERSES[market].map(u => ({ value: u.id, label: u.label, title: u.hint }))} onChange={v => setUniverse(v)} />}
           </div>
           <div className="actions">
             {flow && <Search assets={state.data?.assets ?? []} onPick={pick} />}
@@ -186,6 +194,11 @@ export function App() {
         </header>
 
         <StatusBar market={market} state={state} now={now} timeZone={timeZone} />
+        <details className="method-note">
+          <summary>Signal methodology · research mode</summary>
+          <p>Price, volume and open interest describe participation. Strength is a relative ranking, not a probability of profit or a measurement of institutional inflows. Missing checks remain unavailable. Live trading is not enabled.</p>
+          <p><a href={`${BRAND.repoUrl}/blob/feature/gii-market-integration/docs/SIGNAL_AUDIT.md`} target="_blank" rel="noreferrer">Signal audit</a> · <a href={`${BRAND.repoUrl}/blob/feature/gii-market-integration/docs/THAI_GII_INTEGRATION.md`} target="_blank" rel="noreferrer">GII integration notes</a></p>
+        </details>
 
         <main>
           {!flow && <Loading market={market} state={state} />}
@@ -195,7 +208,7 @@ export function App() {
                 <div className="frame" ref={frameRef}>
                   <div className="frame-head">
                     <span className="fb"><Logo /><b>{BRAND.name}</b></span>
-                    <span className="t"><b>{marketLong}</b> · {universeDef(market, universe).label} · {sessionLabel}{timeZone ? ` · times in ${zoneName(timeZone)}` : ''}</span>
+                    <span className="t"><b>{marketLong}</b> · {universeLabel} · {sessionLabel}{timeZone ? ` · times in ${zoneName(timeZone)}` : ''}</span>
                     <span className="hint">Hover any line, tile or sector · click for the full reading · press / to search</span>
                     <span className="u">{BRAND.repoUrl.replace('https://', '')}</span>
                   </div>
@@ -214,7 +227,7 @@ export function App() {
               : 'For stocks, the build-up label compares the move with relative volume (today’s volume against what the stock normally trades by this time). Support and resistance are the strikes with the most option open interest: the put wall below, the call wall above.'}
           </p>
           <p className="muted">
-            Data: {market === 'crypto' ? 'Binance, Bybit or OKX public market data; Deribit options for BTC and ETH.' : 'Yahoo Finance 5-minute bars and Cboe delayed options, fetched by your local server. Prices can be a few minutes behind.'} For information only, not investment advice.
+            Data: {market === 'crypto' ? 'Binance, Bybit or Gate.io public market data; Deribit options for BTC and ETH where available.' : 'Yahoo Finance 5-minute bars; Cboe delayed options when available. The hosted trial uses a disclosed watchlist and volume-based levels.'} For information only, not investment advice.
             {' '}Free and open source (MIT): <a href={BRAND.repoUrl} target="_blank" rel="noreferrer">{BRAND.repoUrl.replace('https://', '')}</a>.
             {' '}Board idea inspired by <a href="https://github.com/MrChartist/order-flow" target="_blank" rel="noreferrer">Order Flow</a> by Mr. Chartist (Indian F&amp;O).
           </p>
@@ -228,6 +241,7 @@ export function App() {
 }
 
 function StatusBar({ market, state, now, timeZone }: { market: MarketId; state: MarketState; now: number; timeZone?: string }) {
+  if (state.error) return <div className="statusbar data-error" role="status"><b>Source unavailable</b><span>{state.error}</span>{state.data && <span>Last observation: {new Date(state.data.asOf).toLocaleString()}</span>}</div>;
   if (state.fallback) {
     const msg = state.via === 'demo' && state.fallback === 'no local server'
       ? <>This is the <b>simulated demo market</b>. For live {market === 'us' ? 'S&P 500' : 'crypto'} data, start the board with <code>npm start</code> (see the README).</>
@@ -241,25 +255,27 @@ function StatusBar({ market, state, now, timeZone }: { market: MarketId; state: 
     return <div className="statusbar demo"><span>This is the <b>simulated demo market</b> (made-up prices). For live data, stop it and run <code>npm start</code>.</span></div>;
   }
   const d = state.data;
-  const ago = state.updatedAt ? Math.max(0, Math.round((now - (state.status?.lastRefresh ?? state.updatedAt)) / 60_000)) : null;
-  const updated = ago == null ? '' : ago < 1 ? 'updated just now' : `updated ${ago} min ago`;
+  const ago = Math.max(0, Math.round((now - d.asOf) / 60_000));
+  const updated = ago < 1 ? 'latest bar: less than a minute ago' : `latest bar: ${ago} min ago`;
   if (market === 'us') {
     const open = d.marketOpen;
     return (
       <div className={`statusbar ${open ? 'open' : 'closed'}`}>
         <span className="dot" />
-        {open ? <b>Market open</b> : <b>Market closed</b>}
-        <span>{open ? 'live session' : 'showing the last session'}: {d.sessionDate ? dayLabel(Date.parse(`${d.sessionDate}T16:00:00Z`), 'UTC') : ''}, bars to {clock(d.asOf, timeZone)} {zoneName(timeZone)}</span>
+        {open ? <b>Current session</b> : <b>Recorded session</b>}
+        <span>{d.sessionDate ? dayLabel(Date.parse(`${d.sessionDate}T16:00:00Z`), 'UTC') : ''}, bars to {clock(d.asOf, timeZone)} {zoneName(timeZone)}</span>
         <span className="muted">{d.assets.length} names · {updated}{state.status?.optionsLoaded ? ` · option walls for ${state.status.optionsLoaded}` : ''}</span>
+        {d.note && <span className="source-note">{d.note}</span>}
       </div>
     );
   }
   return (
-    <div className="statusbar open">
+    <div className={`statusbar ${d.live && ago <= 10 ? 'open' : 'closed'}`}>
       <span className="dot" />
-      <b>Live</b>
+      <b>{d.live && ago <= 10 ? 'Current observations' : 'Recorded observations'}</b>
       <span>{d.source} · {d.assets.length} perpetuals · trading 24/7</span>
       <span className="muted">{updated}</span>
+      {d.note && <span className="source-note">{d.note}</span>}
     </div>
   );
 }
@@ -269,7 +285,9 @@ function Loading({ market, state }: { market: MarketId; state: MarketState }) {
   const share = s?.total ? Math.min(1, (s.loaded ?? 0) / s.total) : 0;
   return (
     <div className="loading">
-      {s?.phase === 'loading' && s.total ? (
+      {state.error ? (
+        <><p className="big">Market data is unavailable</p><p>The page will retry automatically. You can inspect the Thai research snapshot or open a clearly labelled simulation.</p><div className="empty-actions"><a className="btn" href="?m=th">SET / mai snapshot</a><a className="btn" href={`?m=${market}&demo`}>Open simulation</a><button className="btn" onClick={() => location.reload()}>Retry</button></div></>
+      ) : s?.phase === 'loading' && s.total ? (
         <>
           <p className="big">Loading the S&amp;P 500</p>
           <div className="progress"><i style={{ width: `${(share * 100).toFixed(1)}%` }} /></div>

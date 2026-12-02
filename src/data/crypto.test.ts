@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { binanceFeed, loadCrypto } from './crypto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { binanceFeed, bybitFeed, gateFeed, loadCrypto } from './crypto';
 import { buildFlow } from '../model/flow';
+import { requestBudget } from '../../server/request-budget';
 
 const NOW = Date.parse('2026-11-08T10:00:00Z');
 const BAR = 300_000;
@@ -101,7 +102,9 @@ function mockFetch(route: (url: string) => Response) {
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => route(String(input))));
 }
 
-afterEach(() => vi.unstubAllGlobals());
+// Every mocked response below belongs to NOW, including option expiries.
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(NOW); });
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('live crypto feed (mocked venues)', () => {
   it('reads Binance perps into a full board', async () => {
@@ -174,5 +177,147 @@ describe('live crypto feed (mocked venues)', () => {
   it('reports why when no venue answers', async () => {
     mockFetch(() => new Response('nope', { status: 503 }));
     await expect(loadCrypto(10)).rejects.toThrow(/503/);
+  });
+
+  it.each([
+    ['binance', binanceFeed], ['bybit', bybitFeed], ['gate', gateFeed],
+  ] as const)('%s does not advance asOf when every quote request fails', async (_name, feed) => {
+    mockFetch(binanceRoutes());
+    const data = await feed.load(4);
+    vi.setSystemTime(NOW + 60_000);
+    mockFetch(() => new Response('upstream unavailable', { status: 503 }));
+    await expect(feed.refresh(data)).rejects.toThrow(/no assets returned usable fresh candles/);
+    expect(data.asOf).toBe(NOW);
+  });
+
+  it.each([
+    ['binance', binanceFeed], ['bybit', bybitFeed], ['gate', gateFeed],
+  ] as const)('%s rejects stale replies despite successful HTTP responses', async (_name, feed) => {
+    mockFetch(binanceRoutes());
+    const data = await feed.load(4);
+    vi.setSystemTime(NOW + 30 * 60_000);
+    // Responses still contain the old NOW candles, not the advanced clock.
+    await expect(feed.refresh(data)).rejects.toThrow(/no assets returned usable fresh candles/);
+    expect(data.asOf).toBe(NOW);
+  });
+
+  it('retains the timestamped series for a failed symbol and reports partial refresh', async () => {
+    const route = binanceRoutes();
+    mockFetch(route);
+    const data = await binanceFeed.load(4);
+    vi.setSystemTime(NOW + 60_000);
+    mockFetch(url => {
+      const u = new URL(url);
+      return u.pathname.endsWith('/klines') && u.searchParams.get('symbol') === 'BTCUSDT'
+        ? new Response('failed', { status: 503 }) : route(url);
+    });
+    const next = await binanceFeed.refresh(data);
+    expect(next.assets[0]).toBe(data.assets[0]);
+    expect(next.assets[0].candles.at(-1)!.t).toBe(NOW - BAR);
+    expect(next.asOf).toBe(NOW + 60_000);
+    expect(next.note).toMatch(/3\/4 assets refreshed/);
+  });
+
+  it('rejects an empty source universe rather than reporting a live empty board', async () => {
+    mockFetch(url => new URL(url).pathname === '/fapi/v1/ticker/24hr' ? Response.json([]) : binanceRoutes()(url));
+    await expect(binanceFeed.load(4)).rejects.toThrow(/too few perps/);
+  });
+
+  it('rejects corrupt refreshed candles instead of replacing valid cached prices', async () => {
+    const route = binanceRoutes();
+    mockFetch(route);
+    const data = await binanceFeed.load(4);
+    mockFetch(url => {
+      const u = new URL(url);
+      if (u.pathname.endsWith('/klines')) return Response.json([[NOW - BAR, '1', '1', '1', 'Infinity', '100', NOW, '100', 10, '60', '60', '0']]);
+      return route(url);
+    });
+    await expect(binanceFeed.refresh(data)).rejects.toThrow(/no assets returned usable fresh candles/);
+    expect(data.assets.every(a => a.candles.every(c => Number.isFinite(c.c)))).toBe(true);
+  });
+});
+
+describe('per-invocation request injection', () => {
+  it.each([45, 50])('keeps Gate fallback usable within the hosted %i-request budget, omitting optional walls if exhausted', async limit => {
+    const route = binanceRoutes();
+    const sent: string[] = [];
+    const globalFetch = vi.fn(() => { throw new Error('global fetch must not be used'); });
+    vi.stubGlobal('fetch', globalFetch);
+    const transport: typeof fetch = async input => {
+      const url = String(input);
+      sent.push(url);
+      const host = new URL(url).host;
+      if (host === 'fapi.binance.com') return new Response('unavailable', { status: 451 });
+      if (host === 'api.bybit.com') return new Response('unavailable', { status: 403 });
+      return route(url);
+    };
+    const budget = requestBudget(limit, 30_000, transport);
+    const { data } = await loadCrypto(10, 'auto', { fetcher: budget.fetch });
+    expect(data.source).toBe('Gate.io perps');
+    expect(data.assets).toHaveLength(10);
+    expect(sent.length).toBeLessThanOrEqual(limit);
+    expect(budget.requests).toBe(sent.length);
+    expect(sent.filter(url => url.includes('/contract_stats'))).toHaveLength(30);
+    expect(data.assets.every(a => (a.oi?.length ?? 0) > 250)).toBe(true);
+    expect(sent.filter(url => new URL(url).host === 'www.deribit.com')).toHaveLength(limit === 45 ? 1 : 2);
+    expect(sent).toHaveLength(limit === 45 ? 45 : 46);
+    if (limit === 45) expect(data.assets.find(a => a.symbol === 'ETH')?.options).toBeUndefined();
+    expect(globalFetch).not.toHaveBeenCalled();
+    expect(globalThis.fetch).toBe(globalFetch);
+  });
+
+  it('cannot bypass an exhausted budget through another venue or optional helper', async () => {
+    const route = binanceRoutes(true);
+    let sent = 0;
+    const globalFetch = vi.fn(() => { throw new Error('unbudgeted request'); });
+    vi.stubGlobal('fetch', globalFetch);
+    const fetcher: typeof fetch = async input => {
+      if (sent >= 7) throw new Error('request budget exhausted');
+      sent++;
+      return route(String(input));
+    };
+    await expect(loadCrypto(10, 'auto', { fetcher })).rejects.toThrow();
+    expect(sent).toBe(7);
+    expect(globalFetch).not.toHaveBeenCalled();
+  });
+
+  it('isolates concurrent loaders and keeps a returned refresh on its own fetcher', async () => {
+    const route = binanceRoutes();
+    const first: string[] = [];
+    const second: string[] = [];
+    const globalFetch = vi.fn(() => { throw new Error('unexpected global fetch'); });
+    vi.stubGlobal('fetch', globalFetch);
+    const fetchA: typeof fetch = async input => { first.push(String(input)); return new Response('blocked', { status: 451 }); };
+    const fetchB: typeof fetch = async input => { second.push(String(input)); return route(String(input)); };
+    const [a, b] = await Promise.allSettled([
+      loadCrypto(4, 'binance', { fetcher: fetchA }),
+      loadCrypto(4, 'bybit', { fetcher: fetchB }),
+    ]);
+    expect(a.status).toBe('rejected');
+    expect(b.status).toBe('fulfilled');
+    expect(first.every(url => new URL(url).host === 'fapi.binance.com')).toBe(true);
+    expect(second.every(url => ['api.bybit.com', 'www.deribit.com'].includes(new URL(url).host))).toBe(true);
+    if (b.status !== 'fulfilled') throw new Error('second loader should succeed');
+    const previousCalls = second.length;
+    await b.value.feed.refresh(b.value.data);
+    expect(second.length).toBeGreaterThan(previousCalls);
+    expect(globalFetch).not.toHaveBeenCalled();
+    expect(globalThis.fetch).toBe(globalFetch);
+  });
+
+  it('sends rate-limit retries through the same injected fetcher', async () => {
+    const route = binanceRoutes();
+    let tickerAttempts = 0;
+    const globalFetch = vi.fn(() => { throw new Error('unbudgeted retry'); });
+    vi.stubGlobal('fetch', globalFetch);
+    const fetcher: typeof fetch = async input => {
+      const url = String(input);
+      if (new URL(url).pathname === '/fapi/v1/ticker/24hr' && ++tickerAttempts === 1) return new Response('slow down', { status: 429 });
+      return route(url);
+    };
+    const { data } = await loadCrypto(4, 'binance', { fetcher });
+    expect(data.assets).toHaveLength(4);
+    expect(tickerAttempts).toBe(2);
+    expect(globalFetch).not.toHaveBeenCalled();
   });
 });

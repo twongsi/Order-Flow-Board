@@ -112,7 +112,7 @@ export function assembleUs(states: SymbolState[], opts: AssembleOptions): Market
       candles: [...prevSession.bars, ...todayBars].map(tidy),
       prevClose,
       avgSlotVol,
-      options: s.options ? { callVol: s.options.callVol, putVol: s.options.putVol, strikes: s.options.strikes } : null,
+      options: s.options ? { callVol: s.options.callVol, putVol: s.options.putVol, strikes: s.options.strikes, asOf: s.options.fetchedAt } : null,
     });
   }
   if (!assets.length) return null;

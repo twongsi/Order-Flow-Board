@@ -19,6 +19,8 @@ export interface OIPoint {
 export type StrikeRow = [number, number, number];
 
 export interface OptionsBook {
+  /** Retrieval time of the option snapshot; independent of the price-bar clock. */
+  asOf?: number;
   /** Contracts traded today, calls and puts. Null when the source has no volume. */
   callVol: number | null;
   putVol: number | null;
@@ -66,4 +68,6 @@ export interface MarketData {
   marketOpen?: boolean;
   benchmark: string;
   assets: AssetSeries[];
+  /** Provider request coverage, distinct from whole-market coverage. */
+  coverage?: { universe: 'WATCHLIST'; requested: number; loaded: number; complete: boolean };
 }

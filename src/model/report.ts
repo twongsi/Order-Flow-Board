@@ -31,6 +31,8 @@ export function assetJson(a: FlowAsset, withCandles = false) {
     buildUp: { code: a.buildUp.code, label: a.buildUp.label, fresh: a.buildUp.fresh },
     conviction: { held: a.checksHeld, counted: a.checksCounted, checks: a.checks.map(c => ({ id: c.id, label: c.label, pass: c.pass, note: c.note })) },
     strength: round(a.strength, 3),
+    strengthMeaning: 'relative heuristic rank; not a probability of profit',
+    quality: a.quality,
     support: a.support ? { price: roundPrice(a.support.price), distancePct: round(a.support.distancePct), kind: a.support.kind } : null,
     resistance: a.resistance ? { price: roundPrice(a.resistance.price), distancePct: round(a.resistance.distancePct), kind: a.resistance.kind } : null,
     zone: a.zone ? { low: roundPrice(a.zone.low), high: roundPrice(a.zone.high), from: new Date(a.zone.from).toISOString(), to: new Date(a.zone.to).toISOString() } : null,
@@ -50,7 +52,7 @@ export function applyFilters(list: FlowAsset[], f: Filters): FlowAsset[] {
   if (f.side) out = out.filter(a => a.side === f.side);
   if (f.minChecks != null) out = out.filter(a => a.checksHeld >= f.minChecks!);
   if (f.buildUp?.length) out = out.filter(a => f.buildUp!.includes(a.buildUp.code));
-  if (f.fresh) out = out.filter(a => a.buildUp.fresh);
+  if (f.fresh) out = out.filter(a => a.buildUp.fresh && a.quality.windowComplete);
   if (f.sector) {
     const s = f.sector.toLowerCase();
     out = out.filter(a => a.sectorLabel.toLowerCase().includes(s) || a.sector.toLowerCase() === s);
@@ -62,6 +64,7 @@ export interface BoardMeta {
   universe: string;
   marketOpen?: boolean;
   sessionDate?: string;
+  coverage?: { universe: 'WATCHLIST'; requested: number; loaded: number; complete: boolean };
 }
 
 export function boardJson(flow: Flow, meta: BoardMeta, filters: Filters = {}) {
@@ -72,11 +75,14 @@ export function boardJson(flow: Flow, meta: BoardMeta, filters: Filters = {}) {
     window: flow.window.id,
     windowMeaning: flow.window.scope,
     universe: meta.universe,
+    coverage: meta.coverage ?? null,
     asOf: new Date(flow.asOf).toISOString(),
     marketOpen: meta.marketOpen ?? null,
     sessionDate: meta.sessionDate ?? null,
     source: flow.source,
     live: flow.live,
+    quality: flow.quality,
+    interpretation: { kind: 'participation_heuristic', probabilityOfProfit: null, institutionalNetFlowMeasured: false, productionTradingEnabled: false },
     benchmark: flow.benchmark ? { symbol: flow.benchmark.symbol, changePct: round(flow.benchmark.changePct) } : null,
     counts: { bullish: flow.bullish.length, bearish: flow.bearish.length, rangebound: flow.rangebound.length, total: flow.assets.length },
     sectors: flow.sectors.map(s => ({ name: s.label, changePct: round(s.changePct), lean: s.lean, up: s.bullish, flat: s.rangebound, down: s.bearish })),
@@ -107,6 +113,7 @@ export function boardText(flow: Flow, meta: BoardMeta, top = 10): string {
   const when = new Date(flow.asOf).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
   out.push(`GLOBAL ORDER FLOW: ${flow.market === 'us' ? 'US STOCKS' : 'CRYPTO PERPETUALS'} (${meta.universe}, ${flow.window.label} window, ${flow.window.scope})`);
   out.push(`As of ${when}${meta.marketOpen === false ? ' (market closed: last session)' : ''}. Source: ${flow.source}.`);
+  out.push(`Research interpretation: relative heuristic scores, not probability of profit or institutional net flows. Excluded inputs: ${flow.quality.excluded.length}.`);
   out.push(`Breadth: ${flow.bullish.length} bullish, ${flow.rangebound.length} flat, ${flow.bearish.length} bearish of ${flow.assets.length}. Benchmark ${flow.benchmark?.symbol ?? 'n/a'} ${pct(flow.benchmark?.changePct)}.`);
   out.push('');
   out.push('SECTORS (median move):');
